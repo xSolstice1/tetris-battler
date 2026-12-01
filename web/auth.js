@@ -3,7 +3,9 @@
 // (an HTML overlay: real inputs, so password managers, paste and phone keyboards work).
 //
 // Everyone has a user: a guest is an anonymous user, signed in on the first visit. Creating
-// an account links an email to that same user, so a guest's progress comes along.
+// an account (username, email, password; the email confirms by link) makes a new member;
+// once they sign in, this browser's progress is merged into theirs, so a guest's progress
+// comes along. Members sign in with their username or their email, and a password.
 //
 // The game polls: bb_auth_version() changes whenever the user does; bb_auth_poll() hands
 // over events one at a time (read with bb_auth_take):
@@ -68,15 +70,8 @@
     status = 1;
     changed();
     await pullSave();
-    if (isGuest()) return;
-    // Confirming an email by link lands back here, now a member: offer a password.
-    if (localStorage.getItem("bb.confirming")) {
-      localStorage.removeItem("bb.confirming");
-      openPanel("password");
-    } else if (!username && !panelOpen) {
-      // A member without a username picks one (needed to rank).
-      openPanel("username");
-    }
+    // A member without a username (their name was taken while they confirmed) picks one.
+    if (!isGuest() && !username && !panelOpen) openPanel("username");
   }
 
   async function start() {
@@ -132,37 +127,57 @@
   const go = (to) => (ev) => { ev.preventDefault(); view = to; note = ""; render(); };
   const check = (r) => { if (r.error) throw r.error; return r.data; };
 
+  const badName = (name) =>
+    !/^[A-Za-z0-9_]{3,16}$/.test(name) ? "Usernames are 3 to 16 letters, numbers or _."
+      : /^guest/i.test(name) ? "Pick a username that doesn't start with Guest." : "";
+  const badPassword = (v) =>
+    v.password.length < 8 ? "Use a password of at least 8 characters."
+      : v.password !== v.again ? "Those passwords don't match." : "";
+
   const actions = {
     async signin(v) {
-      check(await client.auth.signInWithPassword({ email: v.email.trim(), password: v.password }));
+      const login = v.login.trim();
+      let email = login;
+      // A username: the server says which email it signs in with (only for the right password).
+      if (!login.includes("@")) {
+        email = check(await client.rpc("login_email", { p_username: login, p_password: v.password }));
+        if (!email) return "Wrong username or password.";
+      }
+      const r = await client.auth.signInWithPassword({ email, password: v.password });
+      if (r.error) {
+        if (/confirm/i.test(r.error.message)) return "Confirm your email first: check your inbox for the link.";
+        if (/invalid login/i.test(r.error.message)) return "Wrong username or password.";
+        throw r.error;
+      }
       view = "home";
     },
-    async link(v) {
-      check(await client.auth.signInWithOtp({ email: v.email.trim(), options: { shouldCreateUser: false, emailRedirectTo: back() } }));
-      return "Check your email for a sign-in link.";
-    },
     async create(v) {
-      // A guest gets the email linked to their user (keeping progress); once it's
-      // confirmed they come back here to pick a password (or keep using email links).
-      localStorage.setItem("bb.confirming", "1");
-      check(await client.auth.updateUser({ email: v.email.trim() }, { emailRedirectTo: back() }));
-      return "Check your email: confirm it to finish making your account.";
+      const name = v.username.trim();
+      const bad = badName(name) || badPassword(v);
+      if (bad) return bad;
+      if (!check(await client.rpc("username_available", { p_username: name }))) return "That username is taken.";
+      check(await client.auth.signUp({
+        email: v.email.trim(),
+        password: v.password,
+        options: { data: { username: name }, emailRedirectTo: back() },
+      }));
+      view = "sent";
     },
     async reset(v) {
       check(await client.auth.resetPasswordForEmail(v.email.trim(), { redirectTo: back() }));
       return "Check your email for a link to set a new password.";
     },
     async password(v) {
-      if (v.password.length < 8) return "Use at least 8 characters.";
-      if (v.password !== v.again) return "Those passwords don't match.";
+      const bad = badPassword(v);
+      if (bad) return bad;
       check(await client.auth.updateUser({ password: v.password }));
-      view = username ? "home" : "username";
-      return username ? "Password set." : "Password set. Now pick a username.";
+      view = "home";
+      return "Password saved.";
     },
     async username(v) {
       const name = v.username.trim();
-      if (!/^[A-Za-z0-9_]{3,16}$/.test(name)) return "3 to 16 letters, numbers or _.";
-      if (/^guest/i.test(name)) return "Pick a name that doesn't start with Guest.";
+      const bad = badName(name);
+      if (bad) return bad;
       const row = { id: user.id, username: name };
       const r = username
         ? await client.from("profiles").update({ username: name }).eq("id", user.id)
@@ -192,32 +207,35 @@
         : [
             el("p", {}, "Signed in as ", el("b", {}, username || "(no username yet)"), el("br"), el("small", {}, user.email || "")),
             el("button", { on: { click: go("username") } }, username ? "Change username" : "Pick a username"),
-            el("button", { on: { click: go("password") } }, "Set a password"),
+            el("button", { on: { click: go("password") } }, "Change password"),
             el("button", { on: { click: act(actions.signout) } }, "Sign out"),
           ],
       signin: () => [
         el("form", { on: { submit: act(actions.signin) } },
-          field("email", "email", "Email", "email"), field("password", "password", "Password", "current-password"),
+          field("login", "text", "Username or email", "username"), field("password", "password", "Password", "current-password"),
           el("button", { class: "primary", type: "submit" }, "Sign in")),
-        el("form", { on: { submit: act(actions.link) } },
-          field("email", "email", "Or get a sign-in link", "email"),
-          el("button", { type: "submit" }, "Email me a link")),
         el("button", { class: "link", on: { click: go("reset") } }, "Forgot password?"),
+        el("button", { class: "link", on: { click: go("create") } }, "No account? Create one"),
         el("p", {}, el("small", {}, "Signing in switches to that account: what you've earned here is merged into it.")),
       ],
       create: () => [
-        el("p", {}, "We'll email you a link to confirm. Your level, records and skins come with you."),
         el("form", { on: { submit: act(actions.create) } },
-          field("email", "email", "Email", "email"), el("button", { class: "primary", type: "submit" }, "Send confirmation")),
+          field("username", "text", "Username", "username"), field("email", "email", "Email", "email"),
+          field("password", "password", "Password", "new-password"), field("again", "password", "Confirm password", "new-password"),
+          el("button", { class: "primary", type: "submit" }, "Create account")),
+        el("p", {}, el("small", {}, "Your email is only used to confirm the account and reset your password. Your level, records and skins come with you.")),
+      ],
+      sent: () => [
+        el("p", {}, "Almost there: we've emailed you a link. Open it to confirm your account, then sign in with your username or email."),
+        el("button", { class: "primary", on: { click: go("signin") } }, "Sign in"),
       ],
       reset: () => [
         el("form", { on: { submit: act(actions.reset) } },
           field("email", "email", "Email", "email"), el("button", { class: "primary", type: "submit" }, "Send reset link")),
       ],
       password: () => [
-        el("p", {}, "Set a password to sign in with it, or close this and keep using email links."),
         el("form", { on: { submit: act(actions.password) } },
-          field("password", "password", "New password", "new-password"), field("again", "password", "Again", "new-password"),
+          field("password", "password", "New password", "new-password"), field("again", "password", "Confirm password", "new-password"),
           el("button", { class: "primary", type: "submit" }, "Save password")),
       ],
       newpass: () => views.password(),

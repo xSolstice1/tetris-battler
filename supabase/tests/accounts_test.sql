@@ -100,5 +100,29 @@ select pg_temp.check(
   (select count(*) from pg_policies where schemaname = 'realtime' and tablename = 'messages' and policyname like 'room members%') = 2,
   'realtime policies exist');
 
+-- Sign-up claims the username from metadata; guests and clashes get no profile
+insert into auth.users (id, email, is_anonymous, raw_user_meta_data, encrypted_password) values
+  ('00000000-0000-0000-0000-0000000000d1', 'dee@example.com', false, '{"username": "Dee_3"}', extensions.crypt('hunter22!', extensions.gen_salt('bf'))),
+  ('00000000-0000-0000-0000-0000000000d2', 'dee2@example.com', false, '{"username": "dee_3"}', extensions.crypt('x', extensions.gen_salt('bf'))),
+  ('00000000-0000-0000-0000-0000000000d3', null, true, '{"username": "Ghost"}', null);
+select pg_temp.check((select username from public.profiles where id = '00000000-0000-0000-0000-0000000000d1') = 'Dee_3', 'signup claims the name');
+select pg_temp.check(not exists (select 1 from public.profiles where id = '00000000-0000-0000-0000-0000000000d2'), 'clash: no profile, signup still ok');
+select pg_temp.check(not exists (select 1 from public.profiles where id = '00000000-0000-0000-0000-0000000000d3'), 'guest: no profile');
+
+-- Signed out: name checks and username sign-in
+set local role anon;
+select pg_temp.check(not public.username_available('DEE_3'), 'taken, any case');
+select pg_temp.check(public.username_available('Fresh_9'), 'free');
+select pg_temp.check(not public.username_available('guest_1'), 'guest names reserved');
+select pg_temp.check(not public.username_available('no spaces'), 'bad format');
+select pg_temp.check(public.login_email('dee_3', 'hunter22!') = 'dee@example.com', 'right password gives the email');
+select pg_temp.check(public.login_email('dee_3', 'wrong') is null, 'wrong password: null');
+select pg_temp.check(public.login_email('nobody_here', 'hunter22!') is null, 'unknown name: null');
+select pg_temp.check(public.login_email('Ghost', 'x') is null, 'guests cannot sign in by name');
+select public.login_email('dee_3', 'wrong') from generate_series(1, 4);
+select pg_temp.fails($$select public.login_email('dee_3', 'hunter22!')$$, 'locked after 5 wrong guesses');
+select pg_temp.fails($$select * from private.login_attempts$$, 'attempts hidden');
+reset role;
+
 do $$ begin raise notice 'accounts tests passed'; end $$;
 rollback;
