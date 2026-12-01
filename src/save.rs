@@ -104,8 +104,11 @@ pub fn load() -> Progress {
     storage::read().map(|t| from_text(&t)).unwrap_or_default()
 }
 
+/// Saves locally, and (signed in, in the browser) to the cloud a moment later.
 pub fn store(p: &Progress) {
-    storage::write(&to_text(p));
+    let text = to_text(p);
+    storage::write(&text);
+    crate::account::push_save(&text);
 }
 
 #[cfg(target_arch = "wasm32")]

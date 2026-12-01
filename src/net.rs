@@ -1,5 +1,8 @@
-//! The network link for online play: in the browser, a Supabase Realtime room through a
-//! small JS plugin (web/net.js); natively, not available (yet).
+//! The network link for online play: in the browser, a private Supabase Realtime room
+//! through a small JS plugin (web/net.js); natively, not available (yet).
+//!
+//! Ids are account user ids (guests included). Only players the server confirms joined the
+//! room are counted or heard, and `name` gives the name the server has for them.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -28,6 +31,12 @@ mod imp {
         fn bb_net_peers() -> i32;
         fn bb_net_is_host() -> i32;
         fn bb_net_leave();
+        fn bb_net_name(ptr: *const u8, len: u32) -> i32;
+    }
+
+    /// The server's name for a verified player: their username, or "" for a guest.
+    pub fn name(id: &str) -> Option<String> {
+        take(unsafe { bb_net_name(id.as_ptr(), id.len() as u32) })
     }
 
     pub fn join(room: &str) {
@@ -105,6 +114,19 @@ mod imp {
         false
     }
     pub fn leave() {}
+    pub fn name(_: &str) -> Option<String> {
+        None
+    }
 }
 
-pub use imp::{is_host, join, leave, me, peers, poll, roster, send, status};
+pub use imp::{is_host, join, leave, me, name, peers, poll, roster, send, status};
+
+/// The name to show for a player: the server's (a username, or a guest label from the id)
+/// once they're verified, otherwise what they told us.
+pub fn display_name(id: &str, claimed: &str) -> String {
+    match name(id) {
+        Some(n) if !n.is_empty() => n,
+        Some(_) => crate::account::guest_name(id),
+        None => claimed.to_owned(),
+    }
+}

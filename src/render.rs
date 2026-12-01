@@ -1872,8 +1872,8 @@ pub struct MenuItem {
 
 // Menu layout, shared by drawing and mouse hit-testing (virtual coordinates).
 const MENU_ITEM_W: f32 = 420.0;
-const MENU_ITEM_H: f32 = 50.0;
-const MENU_ITEM_GAP: f32 = 12.0;
+const MENU_ITEM_H: f32 = 46.0;
+const MENU_ITEM_GAP: f32 = 10.0;
 const MENU_TOP: f32 = 270.0;
 const TOGGLE_W: f32 = 200.0;
 const TOGGLE_H: f32 = 40.0;
@@ -1886,6 +1886,13 @@ pub enum MenuHit {
     /// Opens the settings screen.
     Settings,
     Sound,
+    /// The account chip (top right): opens the account panel.
+    Account,
+}
+
+/// The account chip, top right of the menu.
+fn account_chip_rect() -> Rect {
+    Rect::new(CLASSIC_W - 16.0 - 260.0, 16.0, 260.0, 32.0)
 }
 
 fn menu_item_rect(i: usize) -> Rect {
@@ -1927,8 +1934,11 @@ impl View {
 
 /// What, if anything, is under `screen_pos` (e.g. `mouse_position()`) on a menu
 /// with `items` entries.
-pub fn menu_hit(screen_pos: Vec2, items: usize) -> Option<MenuHit> {
+pub fn menu_hit(screen_pos: Vec2, items: usize, chip: bool) -> Option<MenuHit> {
     let p = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(screen_pos);
+    if chip && account_chip_rect().contains(p) {
+        return Some(MenuHit::Account);
+    }
     (0..items)
         .map(MenuHit::Item)
         .chain([MenuHit::Settings, MenuHit::Sound])
@@ -1941,7 +1951,7 @@ pub fn menu_hit(screen_pos: Vec2, items: usize) -> Option<MenuHit> {
         })
 }
 
-pub fn draw_menu(items: &[MenuItem], selected: usize, hover: Option<MenuHit>, sound_on: bool, scene_on: bool, progress: &Progress) {
+pub fn draw_menu(items: &[MenuItem], selected: usize, hover: Option<MenuHit>, sound_on: bool, scene_on: bool, progress: &Progress, account: Option<&str>) {
     clear_background(hex(0x0b0d14));
     let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
     scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::classic(), scene_on);
@@ -1968,6 +1978,9 @@ pub fn draw_menu(items: &[MenuItem], selected: usize, hover: Option<MenuHit>, so
         ui::rule(&v, x, 177.0, w, Color::new(1.0, 1.0, 1.0, 0.18));
     }
     draw_level_card(&v, progress, cx, 198.0);
+    if let Some(label) = account {
+        draw_account_chip(&v, label, hover == Some(MenuHit::Account));
+    }
 
     for (i, item) in items.iter().enumerate() {
         let r = menu_item_rect(i);
@@ -2676,6 +2689,162 @@ fn draw_level_card(v: &View, progress: &Progress, cx: f32, y: f32) {
 /// The frame around the skins preview.
 fn skin_preview_frame() -> Rect {
     Rect::new(SKIN_PREVIEW_X - 14.0, SKIN_TOP, WIDTH as f32 * PREVIEW_CELL + 16.0 + 72.0 + 28.0, PREVIEW_ROWS as f32 * PREVIEW_CELL + 28.0)
+}
+
+/// Who's signed in, as a small button: the label right-aligned in the chip's rect.
+fn draw_account_chip(v: &View, label: &str, hovered: bool) {
+    let full = account_chip_rect();
+    let size = 13.0;
+    let w = (ui::caps_w(v, label, size, 1.5) + 50.0).min(full.w);
+    let r = Rect::new(full.right() - w, full.y, w, full.h);
+    let st = ui::State::new(false, hovered);
+    ui::button_bg(v, r, 16.0, st, hex(ui::GOLD));
+    let col = ui::label_color(st);
+    // A person glyph: head and shoulders.
+    let (gx, gy) = (r.x + 18.0, r.center().y);
+    v.circle(gx, gy - 4.0, 3.6, col);
+    ui::fill(v, Rect::new(gx - 6.5, gy + 1.5, 13.0, 6.5), 3.5, col, col);
+    ui::caps(v, label, r.x + 32.0, ui::baseline(r.center().y, size), size, col, 1.5);
+}
+
+// ───────────── Leaderboards ─────────────
+
+/// Something clickable on the ranks screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RanksHit {
+    Tab(usize),
+    Account,
+    Back,
+}
+
+const RANKS_CARD: Rect = Rect { x: CLASSIC_W / 2.0 - 300.0, y: 214.0, w: 600.0, h: 372.0 };
+const RANKS_ROWS: usize = 10;
+const RANKS_ROW_H: f32 = 30.0;
+
+fn ranks_tab_rect(i: usize) -> Rect {
+    Rect::new(CLASSIC_W / 2.0 - 166.0 + i as f32 * 172.0, 158.0, 160.0, 38.0)
+}
+
+fn ranks_account_rect() -> Rect {
+    Rect::new(RANKS_CARD.x, RANKS_CARD.bottom() + 14.0, RANKS_CARD.w, 52.0)
+}
+
+fn ranks_back_rect() -> Rect {
+    Rect::new(SKIN_COL_X, 672.0, 120.0, 34.0)
+}
+
+/// What's under `screen_pos` on the ranks screen.
+pub fn ranks_hit(screen_pos: Vec2) -> Option<RanksHit> {
+    let p = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(screen_pos);
+    if ranks_back_rect().contains(p) {
+        return Some(RanksHit::Back);
+    }
+    if ranks_account_rect().contains(p) {
+        return Some(RanksHit::Account);
+    }
+    (0..crate::account::Mode::ALL.len()).find(|&i| ranks_tab_rect(i).contains(p)).map(RanksHit::Tab)
+}
+
+/// The leaderboards: a tab per board, the top ten, and an account card under them.
+pub fn draw_ranks(
+    tab: usize,
+    boards: &[Option<crate::account::Board>; 2],
+    user: Option<&crate::account::User>,
+    status: crate::account::Status,
+    last_score: Option<&Result<bool, String>>,
+    hover: Option<RanksHit>,
+) {
+    use crate::account::{Mode, Status};
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::classic(), true);
+    let cx = CLASSIC_W / 2.0;
+    ui::text_shadow_centered(&v, "RANKS", cx, 118.0, ui::TITLE, WHITE);
+
+    let mode = Mode::ALL[tab.min(Mode::ALL.len() - 1)];
+    for (i, m) in Mode::ALL.iter().enumerate() {
+        let label = match m {
+            Mode::Classic => "CLASSIC",
+            Mode::Battler => "BATTLER",
+        };
+        let st = ui::State::new(i == tab, hover == Some(RanksHit::Tab(i)));
+        ui::button(&v, ranks_tab_rect(i), label, 20.0, st, hex(ui::GOLD));
+    }
+
+    let card = RANKS_CARD;
+    ui::panel(&v, card, &ui::Panel::card());
+    let (c_place, c_name, c_value, c_lines, c_rate) = (card.x + 44.0, card.x + 76.0, card.right() - 220.0, card.right() - 120.0, card.right() - 28.0);
+    let head_y = card.y + 30.0;
+    let value_head = if mode == Mode::Classic { "SCORE" } else { "MONSTERS" };
+    ui::caps_right(&v, "#", c_place, head_y, 11.0, hex(ui::TEXT3), 1.5);
+    ui::caps(&v, "PLAYER", c_name, head_y, 11.0, hex(ui::TEXT3), 1.5);
+    ui::caps_right(&v, value_head, c_value, head_y, 11.0, hex(ui::TEXT3), 1.5);
+    ui::caps_right(&v, "LINES", c_lines, head_y, 11.0, hex(ui::TEXT3), 1.5);
+    ui::caps_right(&v, "PPS", c_rate, head_y, 11.0, hex(ui::TEXT3), 1.5);
+    ui::rule(&v, card.x + 20.0, head_y + 10.0, card.w - 40.0, Color::new(1.0, 1.0, 1.0, 0.08));
+
+    let me = user.filter(|u| u.ranked()).map(|u| u.username.as_str());
+    let board = boards[tab.min(1)].as_ref();
+    let empty = |msg: &str| v.text_centered(msg, cx, card.center().y, 18.0, hex(ui::TEXT2));
+    match (status, board) {
+        (Status::Unavailable, _) => empty("Leaderboards are in the browser version."),
+        (Status::Offline, None) => empty("Couldn't reach the server."),
+        (_, None) => empty("Loading..."),
+        (_, Some(b)) if b.rows.is_empty() => empty("No runs yet. Be the first."),
+        (_, Some(b)) => {
+            for (i, row) in b.rows.iter().take(RANKS_ROWS).enumerate() {
+                let r = Rect::new(card.x + 14.0, head_y + 20.0 + i as f32 * RANKS_ROW_H, card.w - 28.0, RANKS_ROW_H - 4.0);
+                let mine = me == Some(row.name.as_str());
+                if mine {
+                    ui::panel(&v, r, &ui::Panel::well().tint(hex(ui::CYAN), 0.18));
+                } else if i % 2 == 0 {
+                    ui::fill(&v, r, 6.0, Color::new(1.0, 1.0, 1.0, 0.025), Color::new(1.0, 1.0, 1.0, 0.025));
+                }
+                let y = ui::baseline(r.center().y, 17.0);
+                let medal = match row.place {
+                    1 => hex(ui::GOLD),
+                    2 => hex(0xc9d2e3),
+                    3 => hex(ui::ORANGE),
+                    _ => hex(ui::TEXT2),
+                };
+                ui::caps_right(&v, &row.place.to_string(), c_place, y, 15.0, medal, 1.0);
+                v.text_mixed(&row.name, c_name, y, 17.0, if mine { hex(ui::CYAN) } else { WHITE });
+                v.text_right(&row.value.to_string(), c_value, y, 17.0, if row.place <= 3 { medal } else { WHITE });
+                v.text_right(&row.lines.to_string(), c_lines, y, 16.0, hex(ui::TEXT2));
+                let pps = if row.secs > 0.0 { row.pieces as f32 / row.secs } else { 0.0 };
+                v.text_right(&format!("{pps:.2}"), c_rate, y, 16.0, hex(ui::TEXT2));
+            }
+            if let Some(place) = b.mine.filter(|&p| p as usize > RANKS_ROWS.min(b.rows.len())) {
+                ui::caps_centered(&v, &format!("YOU ARE #{place}"), cx, card.bottom() - 16.0, 12.0, hex(ui::CYAN), 2.0);
+            }
+        }
+    }
+
+    // Who's playing, and what to do about it.
+    let r = ranks_account_rect();
+    let st = ui::State::new(false, hover == Some(RanksHit::Account));
+    ui::button_bg(&v, r, 10.0, st, hex(ui::GOLD));
+    let (line, action) = match user {
+        _ if status == Status::Unavailable => ("No accounts in this build".to_owned(), ""),
+        None => ("Not signed in".to_owned(), "SIGN IN"),
+        Some(u) if u.guest => (format!("{}: guests don't rank", u.display_name()), "CREATE ACCOUNT"),
+        Some(u) if u.username.is_empty() => ("Pick a username to rank".to_owned(), "PICK NAME"),
+        Some(u) => {
+            let note = match last_score {
+                Some(Ok(true)) => "  ·  new best booked",
+                Some(Err(_)) => "  ·  last run not booked",
+                _ => "",
+            };
+            (format!("Signed in as {}{note}", u.username), "ACCOUNT")
+        }
+    };
+    v.text_mixed(&line, r.x + 20.0, ui::baseline(r.center().y, 17.0), 17.0, ui::label_color(st));
+    if !action.is_empty() {
+        ui::pill_right(&v, r.right() - 16.0, r.center().y, action, 12.0, hex(ui::GOLD), if st.hovered { ui::Pill::Solid } else { ui::Pill::Soft });
+    }
+
+    back_button(&v, ranks_back_rect(), "BACK", hover == Some(RanksHit::Back));
+    ui::hints(&v, cx, 740.0, &[("Left/Right", "boards"), ("Enter", "account"), ("R", "refresh"), ("Esc", "back")], 13.0);
 }
 
 /// A secondary button with a back chevron.

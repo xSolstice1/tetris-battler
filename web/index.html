@@ -14,6 +14,45 @@
       position: absolute; top: 8px; width: 100%; text-align: center;
       font: 13px system-ui, sans-serif; color: #5d6680; pointer-events: none;
     }
+    /* The account panel (web/auth.js), in the game's UI kit colours. */
+    #bb-account {
+      position: fixed; inset: 0; z-index: 10; display: grid; place-items: center;
+      background: rgba(5, 6, 12, 0.72); backdrop-filter: blur(3px);
+      font: 15px/1.45 system-ui, sans-serif; color: #eef1f8;
+    }
+    #bb-account[hidden] { display: none; }
+    #bb-account .card {
+      position: relative; width: min(380px, calc(100vw - 32px)); box-sizing: border-box;
+      padding: 26px 26px 20px; border-radius: 16px;
+      background: linear-gradient(#1a1f30, #121624); border: 1px solid rgba(255, 255, 255, 0.10);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }
+    #bb-account .card.busy { opacity: 0.7; pointer-events: none; }
+    #bb-account h2 { margin: 0 0 2px; font-size: 20px; letter-spacing: 4px; color: #ffd23f; }
+    #bb-account .who { margin-bottom: 14px; font-size: 13px; letter-spacing: 1px; color: #9aa3b8; text-transform: uppercase; }
+    #bb-account p { margin: 0 0 14px; }
+    #bb-account small { color: #9aa3b8; }
+    #bb-account b { color: #fff; }
+    #bb-account form { display: grid; gap: 10px; margin-bottom: 16px; }
+    #bb-account label { display: grid; gap: 4px; font-size: 12px; letter-spacing: 1px; color: #9aa3b8; text-transform: uppercase; }
+    #bb-account input {
+      font: 16px system-ui, sans-serif; color: #fff; padding: 10px 12px; border-radius: 8px;
+      background: #0b0d14; border: 1px solid rgba(255, 255, 255, 0.14); outline: none;
+    }
+    #bb-account input:focus { border-color: #ffd23f; box-shadow: 0 0 0 3px rgba(255, 210, 63, 0.18); }
+    #bb-account button {
+      display: block; width: 100%; margin: 0 0 8px; padding: 11px; border-radius: 8px; cursor: pointer;
+      font: 600 14px system-ui, sans-serif; letter-spacing: 2px; text-transform: uppercase;
+      color: #eef1f8; background: #222839; border: 1px solid rgba(255, 255, 255, 0.10);
+    }
+    #bb-account button:hover { border-color: rgba(255, 210, 63, 0.6); color: #fff; }
+    #bb-account button.primary { color: #1a1408; background: linear-gradient(#ffd98a, #f2b84b); border: 0; }
+    #bb-account button.link { background: none; border: 0; padding: 4px; color: #9aa3b8; letter-spacing: 1px; font-weight: 500; }
+    #bb-account button.close {
+      position: absolute; top: 10px; right: 10px; width: 32px; height: 32px; padding: 0; margin: 0;
+      font-size: 20px; letter-spacing: 0; background: none; border: 0; color: #9aa3b8;
+    }
+    #bb-account .note { padding: 10px 12px; border-radius: 8px; background: rgba(255, 210, 63, 0.08); color: #ffe3a3; font-size: 14px; }
   </style>
 </head>
 <body>
@@ -24,9 +63,10 @@
        declaring it, which throws under the bundle's "use strict". -->
   <script>var register_plugin;</script>
   <script src="mq_js_bundle.js"></script>
-  <!-- Online play: Supabase Realtime (src/net.rs, net.js). -->
+  <!-- Accounts and online play: Supabase (src/account.rs + auth.js, src/net.rs + net.js). -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="net-config.js"></script>
+  <script src="auth.js"></script>
   <script src="net.js"></script>
   <script>
     // Saved progress (see src/save.rs): one localStorage entry, read in two steps

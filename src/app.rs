@@ -5,6 +5,7 @@ use macroquad::miniquad::CursorIcon;
 use macroquad::miniquad::window::set_mouse_cursor;
 use macroquad::prelude::*;
 
+use crate::account::{self, Board, User};
 use crate::audio::{Audio, Mood, Track};
 use crate::battle::{Battle, BattleEvent};
 use crate::bot::SHADOWS;
@@ -58,11 +59,15 @@ impl Mode {
 enum Entry {
     Play(Mode),
     Skins,
+    /// The leaderboards (and the account card).
+    Ranks,
+    /// The account panel (the chip at the top right, not a list item).
+    Account,
     /// The settings screen (the button beside SOUND, not a list item).
     Settings,
 }
 
-const MENU: [Entry; 5] = [Entry::Play(Mode::Classic), Entry::Play(Mode::Battler), Entry::Play(Mode::Shadow), Entry::Play(Mode::Online), Entry::Skins];
+const MENU: [Entry; 6] = [Entry::Play(Mode::Classic), Entry::Play(Mode::Battler), Entry::Play(Mode::Shadow), Entry::Play(Mode::Online), Entry::Skins, Entry::Ranks];
 
 impl Entry {
     fn menu_item(self) -> MenuItem {
@@ -75,6 +80,14 @@ impl Entry {
             Entry::Skins => MenuItem {
                 title: "SKINS",
                 blurb: "Block styles, boards and colours. Level up and beat shadows to unlock more.",
+            },
+            Entry::Ranks => MenuItem {
+                title: "RANKS",
+                blurb: "The best Classic scores and Battler runs. Make an account to get on the board.",
+            },
+            Entry::Account => MenuItem {
+                title: "ACCOUNT",
+                blurb: "Sign in to keep your progress everywhere and rank on the leaderboards.",
             },
         }
     }
@@ -215,6 +228,7 @@ impl Session {
                 // Party: someone new in the room (they'll be in the next match).
                 Msg::Hello { name, protocol: PROTOCOL, .. } if party => {
                     if !self.names.iter().any(|(id, _)| *id == from) {
+                        let name = crate::net::display_name(&from, &name);
                         self.names.push((from, name));
                         crate::net::send(&Msg::Hello { name: self.my_name.clone(), protocol: PROTOCOL, room: RoomKind::Party }.encode());
                     }
@@ -222,7 +236,7 @@ impl Session {
                 Msg::Hello { .. } => {}
                 Msg::PartyStart { seed, roster } => {
                     if roster.iter().any(|(id, _)| *id == self.me) {
-                        self.next_party = Some((seed, roster));
+                        self.next_party = Some((seed, trusted(roster)));
                     }
                 }
                 m => {
@@ -389,6 +403,8 @@ enum Screen {
     Settings { tab: usize, row: usize, slot: usize, rebinding: Option<(Bind, usize)>, back: Option<Box<Session>> },
     /// Finding an online match.
     Online(Lobby),
+    /// The leaderboards: which board (index into `account::Mode::ALL`).
+    Ranks { tab: usize },
 }
 
 /// The online lobby's steps.
@@ -406,6 +422,14 @@ pub enum Lobby {
 
 /// Who plays the next party match: us first, then the others in the room (at most
 /// `PARTY_MAX` in all).
+/// A roster someone else sent, with the server's names in place of theirs.
+fn trusted(roster: Vec<(String, String)>) -> Vec<(String, String)> {
+    roster.into_iter().map(|(id, name)| {
+        let name = crate::net::display_name(&id, &name);
+        (id, name)
+    }).collect()
+}
+
 fn party_roster(me: &str, my_name: &str, names: &[(String, String)]) -> Vec<(String, String)> {
     std::iter::once((me.to_owned(), my_name.to_owned())).chain(names.iter().cloned()).take(PARTY_MAX).collect()
 }
@@ -433,6 +457,16 @@ pub struct App {
     last_mouse: Vec2,
     /// XP, records, unlocks and the equipped skin (saved).
     progress: Progress,
+    /// The signed-in player (a guest or a member), once known; and the account plugin's
+    /// version when we last looked.
+    user: Option<User>,
+    auth_version: i32,
+    /// The leaderboards as last fetched (per `account::Mode::ALL`), and how the last
+    /// submitted run went.
+    boards: [Option<Board>; 2],
+    last_score: Option<Result<bool, String>>,
+    /// Ranks screen element under the mouse.
+    ranks_hover: Option<render::RanksHit>,
 }
 
 impl App {
@@ -450,6 +484,50 @@ impl App {
             skins_hover: None,
             last_mouse: Vec2::ZERO,
             progress,
+            user: None,
+            auth_version: -1,
+            boards: [None, None],
+            last_score: None,
+            ranks_hover: None,
+        }
+    }
+
+    /// Picks up account changes: who's signed in, their cloud save (merged into this
+    /// browser's progress, then saved both ways), scores booked and boards fetched.
+    fn account_sync(&mut self) {
+        let v = account::version();
+        if v != self.auth_version {
+            self.auth_version = v;
+            let before = self.user.as_ref().map(|u| u.id.clone());
+            self.user = account::user();
+            if let Some(u) = &self.user {
+                self.player_name = u.display_name();
+            }
+            if self.user.as_ref().map(|u| u.id.clone()) != before {
+                self.boards = [None, None];
+                self.last_score = None;
+            }
+        }
+        while let Some(event) = account::poll() {
+            match event {
+                account::Event::Cloud(text) => {
+                    let cloud = crate::save::from_text(&text);
+                    self.progress = self.progress.merge(&cloud);
+                    skins::set_current(self.progress.skin);
+                    crate::save::store(&self.progress);
+                    self.settings_changed();
+                }
+                account::Event::Score(result) => {
+                    self.last_score = Some(result);
+                    for mode in account::Mode::ALL {
+                        account::request_board(mode);
+                    }
+                }
+                account::Event::Board(board) => {
+                    let i = account::Mode::ALL.iter().position(|&m| m == board.mode).unwrap_or(0);
+                    self.boards[i] = Some(board);
+                }
+            }
         }
     }
 
@@ -463,15 +541,38 @@ impl App {
         }
         let key = (s.mode == Mode::Shadow).then(|| SHADOWS[s.shadow.min(SHADOWS.len() - 1)].portrait);
         // (Online matches only earn XP; they keep no per-opponent record.)
-        s.reward = Some(self.progress.finish(&s.run(), key));
+        let run = s.run();
+        s.reward = Some(self.progress.finish(&run, key));
+        // Members' Classic and Battler runs go on the leaderboards (the server keeps bests).
+        if self.user.as_ref().is_some_and(User::ranked) {
+            let secs = s.game.stats.time;
+            match run.kind {
+                RunKind::Classic { score } if score > 0 => account::submit(account::Mode::Classic, score, run.lines, run.pieces, secs),
+                RunKind::Battler { defeated } if defeated > 0 => account::submit(account::Mode::Battler, defeated as u64, run.lines, run.pieces, secs),
+                _ => {}
+            }
+        }
         crate::save::store(&self.progress);
     }
 
     pub fn frame(&mut self, dt: f32) {
-        self.global_keys();
+        self.account_sync();
+        // The account panel (an HTML overlay) has the keyboard and mouse while it's open;
+        // a run in progress pauses under it.
+        let panel = account::panel_open();
+        if panel {
+            if let Screen::Play(s) = &mut self.screen {
+                if s.room.is_none() && !s.over() {
+                    s.paused = true;
+                }
+            }
+        } else {
+            self.global_keys();
+        }
         let s = &self.progress.settings;
         self.audio.set_gains(s.sfx_gain(), s.music_gain());
-        if let Some(next) = self.update(dt) {
+        let next = if panel && !matches!(self.screen, Screen::Play(_)) { None } else { self.update(dt) };
+        if let Some(next) = next {
             let old = std::mem::replace(&mut self.screen, next);
             // Opening settings from pause: the paused run comes along, to go back to.
             if std::mem::take(&mut self.pending_back) {
@@ -490,7 +591,7 @@ impl App {
                 _ => None,
             },
             Screen::Select { selected } => Some(Track::shadow(selected, SHADOWS.len())),
-            Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) => None,
+            Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
         };
         if let Some(track) = next {
             self.audio.prefetch_music(track);
@@ -564,7 +665,7 @@ impl App {
         let mouse = Vec2::from(mouse_position());
         let moved = mouse != self.last_mouse;
         self.last_mouse = mouse;
-        self.hover = render::menu_hit(mouse, MENU.len());
+        self.hover = render::menu_hit(mouse, MENU.len(), self.account_chip().is_some());
         set_mouse_cursor(if self.hover.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
 
         if let (true, Some(MenuHit::Item(i)), Screen::Menu { selected }) = (moved, self.hover, &mut self.screen) {
@@ -576,6 +677,7 @@ impl App {
         match self.hover? {
             MenuHit::Item(i) => Some(MENU[i]),
             MenuHit::Settings => Some(Entry::Settings),
+            MenuHit::Account => Some(Entry::Account),
             MenuHit::Sound => {
                 self.audio.toggle_mute();
                 None
@@ -589,6 +691,10 @@ impl App {
             Screen::Menu { .. } => {
                 if let Some(entry) = self.menu_mouse() {
                     set_mouse_cursor(CursorIcon::Default);
+                    if entry == Entry::Account {
+                        account::open_panel();
+                        return None;
+                    }
                     return Some(self.open(entry));
                 }
                 let Screen::Menu { selected } = &mut self.screen else {
@@ -669,6 +775,7 @@ impl App {
                 None
             }
             Screen::Online(_) => self.online_update(dt),
+            Screen::Ranks { .. } => self.ranks_update(),
             Screen::Play(session) => {
                 let to_menu = Screen::Menu { selected: menu_index(Entry::Play(session.mode)) };
                 if session.over() {
@@ -707,12 +814,76 @@ impl App {
         match entry {
             Entry::Play(mode) => self.start(mode, 0),
             Entry::Settings => settings_screen(None),
+            Entry::Ranks => {
+                for mode in account::Mode::ALL {
+                    account::request_board(mode);
+                }
+                Screen::Ranks { tab: 0 }
+            }
+            Entry::Account => {
+                account::open_panel();
+                Screen::Menu { selected: 0 }
+            }
             Entry::Skins => {
                 // Start on the equipped block style.
                 let row = render::skin_column(0).iter().position(|i| i.equipped_in(self.progress.skin)).unwrap_or(0);
                 Screen::Skins { col: 0, row }
             }
         }
+    }
+
+    /// The menu's account chip: who's playing (none natively, where there are no accounts).
+    fn account_chip(&self) -> Option<String> {
+        match account::status() {
+            account::Status::Unavailable => None,
+            account::Status::Starting => Some("CONNECTING...".to_owned()),
+            account::Status::Offline => Some("OFFLINE".to_owned()),
+            account::Status::Ready => Some(match &self.user {
+                Some(u) if u.guest => format!("{}  ·  SIGN IN", u.display_name()),
+                Some(u) => u.display_name(),
+                None => "SIGN IN".to_owned(),
+            }),
+        }
+    }
+
+    /// The leaderboards: Left / Right / Tab (or the tabs) switch boards, Enter (or the
+    /// account card) opens the account panel, R refreshes, Esc back.
+    fn ranks_update(&mut self) -> Option<Screen> {
+        let mouse = Vec2::from(mouse_position());
+        self.last_mouse = mouse;
+        self.ranks_hover = render::ranks_hit(mouse);
+        set_mouse_cursor(if self.ranks_hover.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+        let Screen::Ranks { tab } = &mut self.screen else {
+            return None;
+        };
+        let count = account::Mode::ALL.len();
+        let clicked = is_mouse_button_pressed(MouseButton::Left);
+        if is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::D) || is_key_pressed(KeyCode::Tab) {
+            *tab = (*tab + 1) % count;
+        }
+        if is_key_pressed(KeyCode::Left) {
+            *tab = (*tab + count - 1) % count;
+        }
+        if is_key_pressed(KeyCode::R) {
+            account::request_board(account::Mode::ALL[*tab]);
+        }
+        match (clicked, self.ranks_hover) {
+            (true, Some(render::RanksHit::Tab(i))) => *tab = i,
+            (true, Some(render::RanksHit::Account)) => account::open_panel(),
+            (true, Some(render::RanksHit::Back)) => {
+                set_mouse_cursor(CursorIcon::Default);
+                return Some(Screen::Menu { selected: menu_index(Entry::Ranks) });
+            }
+            _ => {}
+        }
+        if is_key_pressed(KeyCode::Enter) {
+            account::open_panel();
+        }
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::Menu { selected: menu_index(Entry::Ranks) });
+        }
+        None
     }
 
     /// The skins screen: arrows / mouse to browse, Enter / click to equip, Esc back.
@@ -894,6 +1065,8 @@ impl App {
                             if *kind == RoomKind::Unknown && room != RoomKind::Unknown {
                                 *kind = room;
                             }
+                            // The server's name for them wins over the one they sent.
+                            let name = crate::net::display_name(&from, &name);
                             match names.iter_mut().find(|(id, _)| *id == from) {
                                 Some(entry) => entry.1 = name,
                                 None => {
@@ -904,7 +1077,7 @@ impl App {
                             }
                         }
                         Some(Msg::Start { seed }) => start = Some(seed),
-                        Some(Msg::PartyStart { seed, roster }) if roster.iter().any(|(id, _)| *id == me) => party_start = Some((seed, roster)),
+                        Some(Msg::PartyStart { seed, roster }) if roster.iter().any(|(id, _)| *id == me) => party_start = Some((seed, trusted(roster))),
                         _ => {}
                     }
                 }
@@ -1090,11 +1263,12 @@ impl App {
         match &self.screen {
             Screen::Menu { selected } => {
                 let items: Vec<MenuItem> = MENU.iter().map(|e| e.menu_item()).collect();
-                render::draw_menu(&items, *selected, self.hover, sound_on, self.progress.settings.scene, &self.progress);
+                render::draw_menu(&items, *selected, self.hover, sound_on, self.progress.settings.scene, &self.progress, self.account_chip().as_deref());
                 render::warm_portraits();
             }
             Screen::Select { selected } => render::draw_select(&SHADOWS, *selected, self.hover, self.progress.settings.scene, &self.progress),
             Screen::Online(lobby) => render::draw_online(lobby, &self.player_name, &self.progress, crate::net::is_host()),
+            Screen::Ranks { tab } => render::draw_ranks(*tab, &self.boards, self.user.as_ref(), account::status(), self.last_score.as_ref(), self.ranks_hover),
             Screen::Settings { tab, row, slot, rebinding, back } => {
                 render::draw_settings(&self.progress.settings, self.extra(), *tab, *row, *slot, *rebinding, self.settings_hover, back.is_some())
             }
