@@ -148,6 +148,36 @@ impl Progress {
         Item::all().filter(|&i| self.unlocked(i)).collect()
     }
 
+    /// Joins two saves of the same player (this browser's and the cloud's, or a guest's
+    /// and the account they signed in to): the most XP, the best of every record, and the
+    /// skin and settings of whichever has played more (this one on a tie). Never loses
+    /// progress; wins and losses take the larger count rather than adding, so merging the
+    /// same save twice changes nothing.
+    pub fn merge(&self, other: &Progress) -> Progress {
+        let lead = if other.xp > self.xp { other } else { self };
+        let mut records = self.records.clone();
+        for (key, theirs) in &other.records {
+            let r = records.entry(key.clone()).or_default();
+            r.wins = r.wins.max(theirs.wins);
+            r.losses = r.losses.max(theirs.losses);
+            for (mine, theirs, higher) in [(&mut r.best_time, theirs.best_time, false), (&mut r.best_apm, theirs.best_apm, true), (&mut r.best_pps, theirs.best_pps, true)] {
+                if better(theirs, *mine, higher) {
+                    *mine = theirs;
+                }
+            }
+        }
+        let mut merged = Progress {
+            xp: self.xp.max(other.xp),
+            classic_best: self.classic_best.max(other.classic_best),
+            battle_best: self.battle_best.max(other.battle_best),
+            records,
+            skin: lead.skin,
+            settings: lead.settings.clone(),
+        };
+        merged.sanitize();
+        merged
+    }
+
     /// Takes off anything equipped that isn't unlocked (e.g. an edited save).
     pub fn sanitize(&mut self) {
         let d = Skin::default();
@@ -330,6 +360,32 @@ mod tests {
         p.sanitize();
         assert_eq!(p.skin.style, BlockStyle::Classic);
         assert_eq!(p.skin.palette, Palette::Contrast);
+    }
+
+    #[test]
+    fn merging_keeps_the_best_of_both() {
+        let mut a = Progress { xp: 900, classic_best: 5000, battle_best: 2, ..Default::default() };
+        a.records.insert("deon".into(), ShadowRecord { wins: 3, losses: 1, best_time: Some(80.0), best_apm: Some(30.0), best_pps: None });
+        let mut b = Progress { xp: 400, classic_best: 7000, battle_best: 1, ..Default::default() };
+        b.records.insert("deon".into(), ShadowRecord { wins: 1, losses: 4, best_time: Some(60.0), best_apm: Some(20.0), best_pps: Some(1.5) });
+        b.records.insert("luoyi".into(), ShadowRecord { wins: 2, ..Default::default() });
+        let m = a.merge(&b);
+        assert_eq!((m.xp, m.classic_best, m.battle_best), (900, 7000, 2));
+        assert_eq!(m.record("deon"), ShadowRecord { wins: 3, losses: 4, best_time: Some(60.0), best_apm: Some(30.0), best_pps: Some(1.5) });
+        assert_eq!(m.record("luoyi").wins, 2);
+        assert_eq!(m.merge(&b), m);
+        assert_eq!(b.merge(&a), m);
+        assert_eq!(Progress::default().merge(&a), a);
+    }
+
+    #[test]
+    fn merging_takes_the_skin_of_the_bigger_save() {
+        let mut a = Progress { xp: 50_000, ..Default::default() };
+        let item = Item::all().find(|&i| matches!(i.unlock(), Unlock::Level(n) if n > 1)).expect("a level unlock");
+        assert!(a.equip(item));
+        let fresh = Progress::default();
+        assert_eq!(fresh.merge(&a).skin, a.skin);
+        assert_eq!(a.merge(&fresh).skin, a.skin);
     }
 
     #[test]

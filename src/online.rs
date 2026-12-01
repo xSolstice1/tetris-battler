@@ -9,7 +9,7 @@ use crate::game::{Active, Game, NEXT_PREVIEW};
 use crate::piece::PieceKind;
 
 /// Bumped when the protocol changes, so old and new builds don't play each other.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 /// Rows sent per snapshot: the visible field plus the buffer rows drawn above it.
 const ROWS: usize = 23;
 
