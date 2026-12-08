@@ -259,8 +259,9 @@ impl Versus {
     }
 
     pub fn update(&mut self, dt: f32, player: &mut Game) {
+        let running = !matches!(self.phase, Phase::Countdown { .. });
         if let Some(party) = &mut self.party {
-            party.update(dt);
+            party.update(dt, running);
         }
         match self.phase {
             Phase::Countdown { left } => {

@@ -1543,15 +1543,18 @@ fn draw_party_results(v: &View, vs: &Versus, mine: &Stats, reward: Option<&Rewar
     let title = if won { "WINNER!".to_owned() } else { format!("{place}{}", place_suffix(place)) };
     ui::radial(v, cx, BOARD_Y + 74.0, 150.0, 40.0, with_alpha(color, 0.18), with_alpha(color, 0.0));
     ui::text_shadow_centered(v, &title, cx, BOARD_Y + 92.0, 56.0, color);
-    ui::caps_centered(v, &format!("OF {} PLAYERS", party.players()), cx, BOARD_Y + 120.0, 13.0, hex(ui::TEXT2), 2.5);
+    // How long we lasted (the clock runs on while we watch the others).
+    let lasted = party.my_survived.unwrap_or(party.clock);
+    ui::caps_centered(v, &format!("OF {} PLAYERS", party.players()), cx, BOARD_Y + 116.0, 13.0, hex(ui::TEXT2), 2.5);
+    ui::pill_centered(v, cx, BOARD_Y + 135.0, &format!("SURVIVED {}", stats::clock(lasted)), 12.0, if won { hex(ui::GOLD) } else { hex(ui::TEXT2) }, ui::Pill::Soft);
     let line = format!("{} PPS   ·   {} APM   ·   {} SENT", stats::fmt_rate(mine.pps(), 2), stats::fmt_rate(mine.apm(), 1), vs.sent);
-    v.text_centered(&line, cx, BOARD_Y + 150.0, 16.0, hex(ui::TEXT2));
+    v.text_centered(&line, cx, BOARD_Y + 166.0, 16.0, hex(ui::TEXT2));
 
     let (left, right) = (card.x + 22.0, card.right() - 22.0);
-    let top = BOARD_Y + 172.0;
+    let top = BOARD_Y + 182.0;
     let standings = party.standings("YOU");
-    let row_h = (250.0 / standings.len() as f32).min(28.0);
-    for (i, (name, place, me)) in standings.iter().enumerate() {
+    let row_h = (240.0 / standings.len() as f32).min(28.0);
+    for (i, (name, place, survived, me)) in standings.iter().enumerate() {
         let y = top + i as f32 * row_h;
         let cy = y + row_h / 2.0;
         if *me {
@@ -1567,6 +1570,12 @@ fn draw_party_results(v: &View, vs: &Versus, mine: &Stats, reward: Option<&Rewar
         };
         v.text(&p, left, ui::baseline(cy, size), size, pc);
         v.text_mixed(name, left + 56.0, ui::baseline(cy, size), size, if *me { hex(ui::CYAN) } else { WHITE });
+        // How long each lasted; players still in show the running match clock, faint.
+        let (t, tc) = match survived {
+            Some(t) => (*t, if *place == Some(1) { hex(ui::GOLD) } else { hex(ui::TEXT2) }),
+            None => (party.clock, hex(ui::TEXT3)),
+        };
+        v.text_right(&stats::clock(t), right, ui::baseline(cy, size), size, tc);
     }
     if let Some(r) = reward {
         draw_reward(v, r, BOARD_Y + 432.0);
