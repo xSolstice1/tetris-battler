@@ -329,8 +329,8 @@ impl Session {
         let frozen = self.versus.as_ref().is_some_and(Versus::field_frozen);
         let inverted = self.versus.as_ref().is_some_and(Versus::controls_inverted);
         if self.live() && frozen {
-            // A question covers the field: the piece waits (no gravity, no lock, no keys)
-            // while the clock runs, until it's answered (1-4, or a click / tap) or runs out.
+            // A question covers the field: no keys until it's answered (1-4, or a click /
+            // tap) or runs out, but the piece keeps falling and locking.
             self.input.reset();
             let options = self.versus.as_ref().and_then(|v| v.quiz.as_ref()).and_then(|q| q.open.as_ref()).map_or(0, |o| o.question.options.len());
             let hit = render::quiz_hit(Vec2::from(mouse_position()), options);
@@ -342,7 +342,7 @@ impl Session {
             if let (Some(i), Some(vs)) = (key.or(click), &mut self.versus) {
                 vs.answer(i, &mut self.game);
             }
-            self.game.idle(dt);
+            self.game.tick(dt);
         } else if self.live() {
             if std::mem::take(&mut self.quiz_cursor) {
                 set_mouse_cursor(CursorIcon::Default);

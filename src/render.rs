@@ -1876,7 +1876,7 @@ fn draw_quiz(v: &View, vs: &Versus, quiz: &crate::quiz::Quiz, still: bool) {
     let bar = Rect::new(card.x + 16.0, card.y + 72.0, card.w - 32.0, 10.0);
     ui::progress(v, bar, frac, &ui::Bar::new(with_alpha(bar_color, throb), with_alpha(mix_colors(bar_color, WHITE, 0.3), throb)).glow(0.8));
     ui::caps_right(v, &format!("{:.1}s", open.left.max(0.0)), card.right() - 16.0, card.y + 100.0, 13.0, if urgent { hex(ui::PINK) } else { hex(ui::TEXT2) }, 1.0);
-    ui::caps(v, "FIELD FROZEN", card.x + 16.0, card.y + 100.0, 11.0, hex(ui::TEXT3), 2.0);
+    ui::caps(v, "KEYS LOCKED", card.x + 16.0, card.y + 100.0, 11.0, hex(ui::TEXT3), 2.0);
 
     // The question: a sum big, trivia wrapped.
     let area = Rect::new(card.x + 18.0, card.y + 112.0, card.w - 36.0, 140.0);

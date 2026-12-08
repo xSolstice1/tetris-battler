@@ -244,8 +244,8 @@ impl Versus {
         std::mem::take(&mut self.events)
     }
 
-    /// A question is up: the player's piece is frozen (no gravity, no lock, no keys) until
-    /// it's answered or runs out. The match goes on.
+    /// A question is up: the player's keys are locked until it's answered or runs out. The
+    /// piece still falls and locks, and the match goes on.
     pub fn field_frozen(&self) -> bool {
         self.fighting() && self.quiz.as_ref().is_some_and(Quiz::is_open)
     }
@@ -265,8 +265,8 @@ impl Versus {
         if self.fighting() { self.quiz.as_ref().and_then(Quiz::warning) } else { None }
     }
 
-    /// The player picked option `i` of the question up. Wrong: a garbage line (the question
-    /// stays). Right first time: one queued line is forgiven.
+    /// The player picked option `i` of the question up. Wrong: a garbage line rises at once
+    /// (the question stays). Right first time: one queued line is forgiven.
     pub fn answer(&mut self, i: usize, player: &mut Game) {
         if !self.fighting() {
             return;
@@ -275,7 +275,7 @@ impl Versus {
             return;
         };
         let lines = quiz.answer(i);
-        player.receive_garbage(lines);
+        player.raise_now(lines);
         let events = quiz.take_events();
         if events.contains(&QuizEvent::Closed(Outcome::Correct)) {
             player.forgive_garbage(1);
@@ -336,7 +336,7 @@ impl Versus {
 
         if let Some(quiz) = &mut self.quiz {
             let lines = quiz.update(dt, player.grounded());
-            player.receive_garbage(lines);
+            player.raise_now(lines);
             self.events.extend(quiz.take_events().into_iter().map(VsEvent::Quiz));
         }
 
@@ -507,18 +507,37 @@ mod quiz_tests {
         *SHADOWS.iter().find(|p| p.portrait == key).unwrap()
     }
 
-    /// One frame as the app plays it: the player's field ticks unless a question froze it
-    /// (then only its clock runs).
+    /// One frame as the app plays it: the player's field ticks (a question only locks the keys).
     fn frame(vs: &mut Versus, player: &mut Game, dt: f32) {
-        if vs.fighting() && !vs.field_frozen() {
+        if vs.fighting() {
             player.tick(dt);
-        } else if vs.field_frozen() {
-            player.idle(dt);
         }
         for e in player.take_events() {
             vs.on_player_event(&e);
         }
         vs.update(dt, player);
+    }
+
+    /// Rows on the field holding garbage.
+    fn garbage_rows(g: &Game) -> usize {
+        (0..crate::board::TOTAL_ROWS).filter(|&y| g.board.row(y).iter().any(|c| matches!(c, Some(crate::board::Cell::Garbage)))).count()
+    }
+
+    /// A frame that also counts garbage rising on the player's field.
+    fn frame_counting(vs: &mut Versus, player: &mut Game, dt: f32, rose: &mut u32) {
+        if vs.fighting() {
+            player.tick(dt);
+        }
+        for e in player.take_events() {
+            vs.on_player_event(&e);
+        }
+        vs.update(dt, player);
+        for e in player.take_events() {
+            if let Event::GarbageRose { lines } = e {
+                *rose += lines;
+            }
+            vs.on_player_event(&e);
+        }
     }
 
     /// Plays until a question is up.
@@ -533,18 +552,17 @@ mod quiz_tests {
     }
 
     #[test]
-    fn a_question_freezes_the_field_but_not_the_match() {
+    fn a_question_locks_the_keys_but_play_goes_on() {
         let mut player = Game::new(11);
         let mut vs = Versus::new(terry(false), 11, &mut player);
         until_asked(&mut vs, &mut player);
-        let (piece, board, shadow_pieces, time) = (player.active, player.board.clone(), vs.shadow.stats.pieces, player.stats.time);
+        let (piece, pieces, shadow_pieces, time) = (player.active, player.stats.pieces, vs.shadow.stats.pieces, player.stats.time);
         let t0 = vs.time;
         for _ in 0..(60 * 5) {
             frame(&mut vs, &mut player, 1.0 / 60.0);
         }
         assert!(vs.field_frozen(), "still up after 5 s");
-        assert_eq!(player.active, piece, "the piece doesn't fall while frozen");
-        assert_eq!(player.board, board);
+        assert!(player.stats.pieces > pieces || player.active.y > piece.y, "the piece keeps falling");
         assert!(vs.shadow.stats.pieces > shadow_pieces, "Terrynator keeps playing");
         assert!((vs.time - t0 - 5.0).abs() < 0.05, "the match clock runs");
         assert!((player.stats.time - time - 5.0).abs() < 0.05, "so does the survival clock");
@@ -557,13 +575,14 @@ mod quiz_tests {
         until_asked(&mut vs, &mut player);
         vs.take_events();
         let answer = vs.quiz.as_ref().unwrap().open.as_ref().unwrap().question.answer;
-        let pending = player.pending_garbage();
+        let (pending, rows) = (player.pending_garbage(), garbage_rows(&player));
         vs.answer((answer + 1) % 4, &mut player);
         assert!(vs.field_frozen(), "a wrong answer keeps the question up");
-        assert_eq!(player.pending_garbage(), pending + 1);
+        assert_eq!(garbage_rows(&player), rows + 1, "the line rises at once");
+        assert_eq!(player.pending_garbage(), pending, "not queued, so it can't be cancelled");
         vs.answer(answer, &mut player);
         assert!(!vs.field_frozen(), "right: play resumes");
-        assert_eq!(player.pending_garbage(), pending + 1, "no forgiveness after a slip");
+        assert_eq!(player.pending_garbage(), pending, "no forgiveness after a slip");
         assert_eq!(vs.take_events(), vec![VsEvent::Quiz(QuizEvent::Wrong), VsEvent::Quiz(QuizEvent::Closed(Outcome::Recovered))]);
     }
 
@@ -583,16 +602,18 @@ mod quiz_tests {
         let mut player = Game::new(14);
         let mut vs = Versus::new(terry(false), 14, &mut player);
         until_asked(&mut vs, &mut player);
-        let pending = player.pending_garbage();
-        let piece = player.active;
+        let mut rose = 0;
         for _ in 0..(60.0 * 10.2) as u32 {
-            frame(&mut vs, &mut player, 1.0 / 60.0);
+            let open = vs.field_frozen();
+            frame_counting(&mut vs, &mut player, 1.0 / 60.0, &mut rose);
+            if open && !vs.field_frozen() {
+                break;
+            }
         }
         assert!(!vs.field_frozen());
         assert_eq!(vs.quiz.as_ref().unwrap().last.map(|l| l.0), Some(Outcome::Timeout));
         assert_eq!(vs.quiz.as_ref().unwrap().penalties, 1);
-        assert!(player.pending_garbage() >= pending + 1 || player.stats.pieces > 0, "the line is queued (or already rose)");
-        assert_ne!(player.active, piece, "gravity moves the piece again");
+        assert!(rose >= 1, "the line rose at once");
     }
 
     #[test]

@@ -318,11 +318,25 @@ impl Game {
         self.cancel_garbage(lines)
     }
 
-    /// Lets `dt` of play time pass with the field frozen (a quiz question is up): the clock
-    /// runs, nothing falls or locks.
-    pub fn idle(&mut self, dt: f32) {
-        if !self.game_over {
-            self.stats.time += dt;
+    /// Raises `lines` of garbage at once, not queued (a quiz penalty): no clear can cancel
+    /// it. A falling piece the rows run into is lifted with them. Tops out if it doesn't fit.
+    pub fn raise_now(&mut self, lines: u32) {
+        if lines == 0 || self.game_over {
+            return;
+        }
+        let hole = self.garbage_rng.below(WIDTH);
+        let mut fits = self.board.push_garbage(lines as usize, hole);
+        let a = self.active;
+        let mut y = a.y;
+        while !self.board.fits(a.kind, a.rot, a.x, y) && y > a.y - lines as i32 {
+            y -= 1;
+        }
+        fits &= self.board.fits(a.kind, a.rot, a.x, y);
+        self.active.y = y;
+        self.lowest_y = self.lowest_y.min(y);
+        self.events.push(Event::GarbageRose { lines });
+        if !fits {
+            self.end_game();
         }
     }
 

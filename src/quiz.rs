@@ -1,6 +1,7 @@
 //! Terrynator's quiz and Nightmare glitches. Every so often a question covers the player's
-//! field and their piece freezes until they answer: a generated sum or a trivia question,
-//! multiple choice, against a timer. A wrong answer costs a garbage line and the question
+//! field and their keys lock until they answer (the piece still falls): a generated sum or a
+//! trivia question, multiple choice, against a timer. A wrong answer raises a garbage line at
+//! once and the question
 //! stays up (the wrong option is struck out); running out of time costs a line and closes
 //! it. The match goes on meanwhile: the shadow keeps playing, the clock keeps running.
 //!
@@ -283,7 +284,7 @@ impl Quiz {
         std::mem::take(&mut self.events)
     }
 
-    /// A question is up: the player's field is frozen.
+    /// A question is up: the player's keys are locked (their piece still falls).
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
