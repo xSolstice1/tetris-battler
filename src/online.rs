@@ -51,6 +51,13 @@ pub fn clean_name(s: &str) -> String {
     s.chars().filter(|c| !"|;:,\n".contains(*c)).take(16).collect()
 }
 
+/// A player id as it travels in messages: an account's user id is a 36-character UUID, so
+/// ids keep their full length (only letters, digits and dashes, which every id is made of).
+/// Cutting them like names made `PartyStart` and `Hit` name nobody.
+pub fn clean_id(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect()
+}
+
 /// Everything the other side needs to draw a field and its numbers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
@@ -178,10 +185,10 @@ impl Msg {
                 format!("hello|{}|{protocol}|{k}", clean_name(name))
             }
             Msg::PartyStart { seed, roster } => {
-                let list: Vec<String> = roster.iter().map(|(id, name)| format!("{}:{}", clean_name(id), clean_name(name))).collect();
+                let list: Vec<String> = roster.iter().map(|(id, name)| format!("{}:{}", clean_id(id), clean_name(name))).collect();
                 format!("pstart|{seed}|{}", list.join(";"))
             }
-            Msg::Hit { to, lines } => format!("hit|{}|{lines}", clean_name(to)),
+            Msg::Hit { to, lines } => format!("hit|{}|{lines}", clean_id(to)),
             Msg::Start { seed } => format!("start|{seed}"),
             Msg::Snap(s) => format!("snap|{}", s.encode()),
             Msg::Garbage(n) => format!("garbage|{n}"),
@@ -206,13 +213,13 @@ impl Msg {
                 },
             },
             ["pstart", seed, list] => {
-                let roster: Vec<(String, String)> = list.split(';').filter_map(|e| e.split_once(':')).map(|(id, n)| (clean_name(id), clean_name(n))).take(PARTY_MAX).collect();
+                let roster: Vec<(String, String)> = list.split(';').filter_map(|e| e.split_once(':')).map(|(id, n)| (clean_id(id), clean_name(n))).take(PARTY_MAX).collect();
                 if roster.len() < 2 {
                     return None;
                 }
                 Msg::PartyStart { seed: seed.parse().ok()?, roster }
             }
-            ["hit", to, n] => Msg::Hit { to: clean_name(to), lines: n.parse::<u32>().ok()?.min(30) },
+            ["hit", to, n] => Msg::Hit { to: clean_id(to), lines: n.parse::<u32>().ok()?.min(30) },
             ["start", seed] => Msg::Start { seed: seed.parse().ok()? },
             ["snap", rest @ ..] => Msg::Snap(Snapshot::decode(rest)?),
             // A single clear can't send more than a perfect clear quad with a big combo.
@@ -258,6 +265,9 @@ mod tests {
             Msg::Hello { name: "Deon".into(), protocol: PROTOCOL, room: RoomKind::Unknown },
             Msg::PartyStart { seed: 77, roster: vec![("ab12".into(), "PLAYER 101".into()), ("zz9".into(), "Luoyi".into())] },
             Msg::Hit { to: "ab12".into(), lines: 5 },
+            // Account ids are UUIDs, longer than any name.
+            Msg::PartyStart { seed: 9, roster: vec![("3f2b8c1e-7d4a-4b9e-9c21-5a6f0e8d1b37".into(), "PLAYER 101".into()), ("a1c9e5f0-2b3d-4e6f-8a9b-0c1d2e3f4a5b".into(), "Luoyi".into())] },
+            Msg::Hit { to: "a1c9e5f0-2b3d-4e6f-8a9b-0c1d2e3f4a5b".into(), lines: 2 },
             Msg::Start { seed: 123456789 },
             Msg::Snap(Snapshot::of(&g)),
             Msg::Garbage(4),
