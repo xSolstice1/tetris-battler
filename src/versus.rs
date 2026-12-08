@@ -10,6 +10,7 @@ use crate::bot::{Bot, Profile};
 use crate::online::Msg;
 use crate::party::Party;
 use crate::game::{Event, Game};
+use crate::quiz::{Glitch, Outcome, Quiz, QuizEvent};
 
 /// Seconds of "3, 2, 1" before pieces fall.
 pub const COUNTDOWN: f32 = 3.0;
@@ -37,6 +38,8 @@ pub enum VsEvent {
     Sent { lines: u32 },
     /// The shadow's clear sent garbage to the player.
     Received { lines: u32 },
+    /// Terrynator's quiz and glitches.
+    Quiz(QuizEvent),
 }
 
 pub struct Versus {
@@ -63,6 +66,8 @@ pub struct Versus {
     outbox: Vec<Msg>,
     /// Party rooms: everyone else's fields and the standings (`shadow` goes unused).
     pub party: Option<Party>,
+    /// A quiz shadow's questions (and Nightmare's glitches).
+    pub quiz: Option<Quiz>,
 }
 
 /// The stand-in profile for an online opponent (colour, labels; no bot, no portrait).
@@ -81,6 +86,9 @@ pub const REMOTE: Profile = Profile {
     pc_search: false,
     color: 0x7fd8ff,
     portrait: "",
+    tier: 5,
+    unlock: None,
+    quiz: None,
 };
 
 /// Garbage a clear sends: its attack minus what went into cancelling.
@@ -119,6 +127,7 @@ impl Versus {
             remote: None,
             outbox: Vec::new(),
             party: None,
+            quiz: profile.quiz.map(|rules| Quiz::new(rules, seed)),
         }
     }
 
@@ -235,6 +244,45 @@ impl Versus {
         std::mem::take(&mut self.events)
     }
 
+    /// A question is up: the player's piece is frozen (no gravity, no lock, no keys) until
+    /// it's answered or runs out. The match goes on.
+    pub fn field_frozen(&self) -> bool {
+        self.fighting() && self.quiz.as_ref().is_some_and(Quiz::is_open)
+    }
+
+    /// The invert glitch is on: left / right and the rotations are swapped.
+    pub fn controls_inverted(&self) -> bool {
+        self.fighting() && self.quiz.as_ref().is_some_and(Quiz::inverted)
+    }
+
+    /// How far the player's field is turned over (0 upright, 1 upside down).
+    pub fn flip(&self) -> f32 {
+        if self.fighting() { self.quiz.as_ref().map_or(0.0, Quiz::flip) } else { 0.0 }
+    }
+
+    /// A glitch about to hit, and seconds until it does.
+    pub fn glitch_warning(&self) -> Option<(Glitch, f32)> {
+        if self.fighting() { self.quiz.as_ref().and_then(Quiz::warning) } else { None }
+    }
+
+    /// The player picked option `i` of the question up. Wrong: a garbage line (the question
+    /// stays). Right first time: one queued line is forgiven.
+    pub fn answer(&mut self, i: usize, player: &mut Game) {
+        if !self.fighting() {
+            return;
+        }
+        let Some(quiz) = &mut self.quiz else {
+            return;
+        };
+        let lines = quiz.answer(i);
+        player.receive_garbage(lines);
+        let events = quiz.take_events();
+        if events.contains(&QuizEvent::Closed(Outcome::Correct)) {
+            player.forgive_garbage(1);
+        }
+        self.events.extend(events.into_iter().map(VsEvent::Quiz));
+    }
+
     /// The player's field did something: their clears attack the shadow.
     pub fn on_player_event(&mut self, event: &Event) {
         if !self.fighting() {
@@ -284,6 +332,12 @@ impl Versus {
         if level != self.shadow.level {
             self.shadow.set_level(level);
             player.set_level(level);
+        }
+
+        if let Some(quiz) = &mut self.quiz {
+            let lines = quiz.update(dt, player.grounded());
+            player.receive_garbage(lines);
+            self.events.extend(quiz.take_events().into_iter().map(VsEvent::Quiz));
         }
 
         if self.online() {
@@ -442,6 +496,189 @@ mod tests {
         assert_eq!(vs.phase, Phase::Over { player_won: false }, "the sharp shadow should win");
     }
 }
+#[cfg(test)]
+mod quiz_tests {
+    use super::*;
+    use crate::bot::SHADOWS;
+    use crate::quiz::Outcome;
+
+    fn terry(nightmare: bool) -> crate::bot::Profile {
+        let key = if nightmare { "terrynator_nightmare" } else { "terrynator" };
+        *SHADOWS.iter().find(|p| p.portrait == key).unwrap()
+    }
+
+    /// One frame as the app plays it: the player's field ticks unless a question froze it
+    /// (then only its clock runs).
+    fn frame(vs: &mut Versus, player: &mut Game, dt: f32) {
+        if vs.fighting() && !vs.field_frozen() {
+            player.tick(dt);
+        } else if vs.field_frozen() {
+            player.idle(dt);
+        }
+        for e in player.take_events() {
+            vs.on_player_event(&e);
+        }
+        vs.update(dt, player);
+    }
+
+    /// Plays until a question is up.
+    fn until_asked(vs: &mut Versus, player: &mut Game) {
+        for _ in 0..(60 * 60) {
+            frame(vs, player, 1.0 / 60.0);
+            if vs.field_frozen() {
+                return;
+            }
+        }
+        panic!("no question in a minute");
+    }
+
+    #[test]
+    fn a_question_freezes_the_field_but_not_the_match() {
+        let mut player = Game::new(11);
+        let mut vs = Versus::new(terry(false), 11, &mut player);
+        until_asked(&mut vs, &mut player);
+        let (piece, board, shadow_pieces, time) = (player.active, player.board.clone(), vs.shadow.stats.pieces, player.stats.time);
+        let t0 = vs.time;
+        for _ in 0..(60 * 5) {
+            frame(&mut vs, &mut player, 1.0 / 60.0);
+        }
+        assert!(vs.field_frozen(), "still up after 5 s");
+        assert_eq!(player.active, piece, "the piece doesn't fall while frozen");
+        assert_eq!(player.board, board);
+        assert!(vs.shadow.stats.pieces > shadow_pieces, "Terrynator keeps playing");
+        assert!((vs.time - t0 - 5.0).abs() < 0.05, "the match clock runs");
+        assert!((player.stats.time - time - 5.0).abs() < 0.05, "so does the survival clock");
+    }
+
+    #[test]
+    fn wrong_keeps_the_question_and_costs_a_line_right_closes_it() {
+        let mut player = Game::new(12);
+        let mut vs = Versus::new(terry(false), 12, &mut player);
+        until_asked(&mut vs, &mut player);
+        vs.take_events();
+        let answer = vs.quiz.as_ref().unwrap().open.as_ref().unwrap().question.answer;
+        let pending = player.pending_garbage();
+        vs.answer((answer + 1) % 4, &mut player);
+        assert!(vs.field_frozen(), "a wrong answer keeps the question up");
+        assert_eq!(player.pending_garbage(), pending + 1);
+        vs.answer(answer, &mut player);
+        assert!(!vs.field_frozen(), "right: play resumes");
+        assert_eq!(player.pending_garbage(), pending + 1, "no forgiveness after a slip");
+        assert_eq!(vs.take_events(), vec![VsEvent::Quiz(QuizEvent::Wrong), VsEvent::Quiz(QuizEvent::Closed(Outcome::Recovered))]);
+    }
+
+    #[test]
+    fn right_first_time_forgives_a_queued_line() {
+        let mut player = Game::new(13);
+        let mut vs = Versus::new(terry(false), 13, &mut player);
+        until_asked(&mut vs, &mut player);
+        player.receive_garbage(2);
+        let answer = vs.quiz.as_ref().unwrap().open.as_ref().unwrap().question.answer;
+        vs.answer(answer, &mut player);
+        assert_eq!(player.pending_garbage(), 1);
+    }
+
+    #[test]
+    fn timeout_costs_a_line_and_play_resumes() {
+        let mut player = Game::new(14);
+        let mut vs = Versus::new(terry(false), 14, &mut player);
+        until_asked(&mut vs, &mut player);
+        let pending = player.pending_garbage();
+        let piece = player.active;
+        for _ in 0..(60.0 * 10.2) as u32 {
+            frame(&mut vs, &mut player, 1.0 / 60.0);
+        }
+        assert!(!vs.field_frozen());
+        assert_eq!(vs.quiz.as_ref().unwrap().last.map(|l| l.0), Some(Outcome::Timeout));
+        assert_eq!(vs.quiz.as_ref().unwrap().penalties, 1);
+        assert!(player.pending_garbage() >= pending + 1 || player.stats.pieces > 0, "the line is queued (or already rose)");
+        assert_ne!(player.active, piece, "gravity moves the piece again");
+    }
+
+    #[test]
+    fn the_quiz_stops_with_the_match() {
+        let mut player = Game::new(15);
+        let mut vs = Versus::new(terry(true), 15, &mut player);
+        until_asked(&mut vs, &mut player);
+        vs.shadow.game_over = true;
+        frame(&mut vs, &mut player, 1.0 / 60.0);
+        assert!(vs.player_won());
+        assert!(!vs.field_frozen() && !vs.controls_inverted() && vs.flip() == 0.0 && vs.glitch_warning().is_none());
+        let answer = vs.quiz.as_ref().unwrap().open.as_ref().map(|o| o.question.answer).unwrap_or(0);
+        let pending = player.pending_garbage();
+        vs.answer((answer + 1) % 4, &mut player);
+        assert_eq!(player.pending_garbage(), pending, "answers after the end do nothing");
+    }
+
+    /// Beatable: a player who takes 2.5 s per question and gets one in five wrong beats
+    /// Terrynator at Luoyi Extreme's pace (about 1.2 PPS) and his Nightmare at Deon's (1.65)
+    /// most of the time. (Bots don't feel the glitches; people will.)
+    #[test]
+    fn a_steady_player_beats_both_terrynators() {
+        for (nightmare, me) in [(false, 4), (true, 5)] {
+            let mut wins = 0;
+            for seed in 1..=10u64 {
+                let mut player = Game::new(seed);
+                let mut vs = Versus::new(terry(nightmare), seed, &mut player);
+                let mut me = crate::bot::Bot::new(SHADOWS[me], seed * 7 + 1);
+                let dt = 1.0 / 60.0;
+                for _ in 0..(60 * 600) {
+                    if vs.over() {
+                        break;
+                    }
+                    if vs.fighting() && !vs.field_frozen() {
+                        me.update(dt, &mut player);
+                    }
+                    if let Some(open) = vs.quiz.as_ref().and_then(|q| q.open.as_ref()) {
+                        if open.age > 2.5 {
+                            let slip = vs.quiz.as_ref().unwrap().asked % 5 == 0 && open.wrong.is_empty();
+                            let pick = if slip { (open.question.answer + 1) % 4 } else { open.question.answer };
+                            vs.answer(pick, &mut player);
+                        }
+                    }
+                    frame(&mut vs, &mut player, dt);
+                }
+                wins += vs.player_won() as u32;
+            }
+            assert!(wins >= 7, "nightmare {nightmare}: won {wins}/10");
+        }
+    }
+
+    #[test]
+    fn other_shadows_never_quiz() {
+        let mut player = Game::new(16);
+        let mut vs = Versus::new(SHADOWS[3], 16, &mut player);
+        for _ in 0..(60 * 40) {
+            frame(&mut vs, &mut player, 1.0 / 60.0);
+            assert!(!vs.field_frozen() && !vs.controls_inverted());
+        }
+        assert!(vs.quiz.is_none());
+    }
+
+    #[test]
+    fn nightmare_glitches_reach_the_player() {
+        let mut player = Game::new(17);
+        let mut vs = Versus::new(terry(true), 17, &mut player);
+        let (mut flipped, mut inverted) = (false, false);
+        for _ in 0..(60 * 120) {
+            frame(&mut vs, &mut player, 1.0 / 60.0);
+            if let Some(open) = vs.quiz.as_ref().and_then(|q| q.open.as_ref()) {
+                assert!(vs.flip() == 0.0 && !vs.controls_inverted(), "no glitch with a question up");
+                if open.age > 2.0 {
+                    let a = open.question.answer;
+                    vs.answer(a, &mut player);
+                }
+            }
+            flipped |= vs.flip() > 0.0;
+            inverted |= vs.controls_inverted();
+            if vs.over() {
+                break;
+            }
+        }
+        assert!(flipped || inverted, "a glitch in two minutes");
+    }
+}
+
 #[cfg(test)]
 mod online_tests {
     use super::*;

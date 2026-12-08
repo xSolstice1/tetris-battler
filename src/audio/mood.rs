@@ -19,13 +19,12 @@ pub enum Track {
 }
 
 impl Track {
-    /// Shadow `index` out of `count` (easiest first): bottom three get the calm
-    /// groove, the top two the nightmare, the rest the rival theme.
-    pub fn shadow(index: usize, count: usize) -> Self {
-        let from_top = count.saturating_sub(index + 1);
-        Track::Shadow(if from_top < 2 {
+    /// A shadow of difficulty `tier` (see `bot::Profile::tier`): the bottom three get the
+    /// calm groove, the top two the nightmare, the rest the rival theme.
+    pub fn shadow(tier: u32) -> Self {
+        Track::Shadow(if tier >= 6 {
             2
-        } else if index < 3 {
+        } else if tier < 3 {
             0
         } else {
             1
@@ -148,14 +147,15 @@ mod tests {
 
     #[test]
     fn shadows_get_tracks_by_difficulty() {
-        let n = SHADOWS.len();
-        let tracks: Vec<Track> = (0..n).map(|i| Track::shadow(i, n)).collect();
+        let tracks: Vec<Track> = SHADOWS.iter().map(|p| Track::shadow(p.tier)).collect();
         let name = |s: &str| SHADOWS.iter().position(|p| p.name == s).unwrap();
         assert_eq!(tracks[name("JIANJIE THE SLOTH")], Track::Shadow(0));
         assert_eq!(tracks[name("LUOYI ANGEL")], Track::Shadow(0));
         assert_eq!(tracks[name("DEON")], Track::Shadow(1));
         assert_eq!(tracks[name("DEON EXTREME")], Track::Shadow(2));
         assert_eq!(tracks[name("DEON NIGHTMARE")], Track::Shadow(2));
+        assert_eq!(tracks[name("TERRYNATOR")], Track::Shadow(1));
+        assert_eq!(tracks[name("TERRYNATOR NIGHTMARE")], Track::Shadow(2));
     }
 
     #[test]

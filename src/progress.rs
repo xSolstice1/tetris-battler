@@ -103,7 +103,7 @@ fn run_xp(run: &Run) -> u32 {
     let mode = match run.kind {
         RunKind::Classic { score } => (score / 1000).min(200) as u32,
         RunKind::Battler { defeated } => defeated * 25,
-        RunKind::Shadow { shadow, won: true, .. } => 60 + 40 * shadow as u32,
+        RunKind::Shadow { shadow, won: true, .. } => 60 + 40 * crate::bot::SHADOWS.get(shadow).map_or(0, |p| p.tier),
         RunKind::Shadow { won: false, .. } => 10,
         RunKind::Online { won: true } => 120,
         RunKind::Online { won: false } => 20,
@@ -142,6 +142,11 @@ impl Progress {
             Unlock::Level(n) => self.level() >= n,
             Unlock::Beat(key) => self.record(key).wins > 0,
         }
+    }
+
+    /// A shadow can be fought: it has no lock, or the shadow before it has been beaten.
+    pub fn shadow_unlocked(&self, p: &crate::bot::Profile) -> bool {
+        p.unlock.is_none_or(|key| self.record(key).wins > 0)
     }
 
     fn unlocked_items(&self) -> Vec<Item> {
@@ -281,6 +286,19 @@ mod tests {
 
     fn run(kind: RunKind) -> Run {
         Run { kind, lines: 10, attack: 4, pieces: 30, apm: Some(20.0), pps: Some(1.0) }
+    }
+
+    #[test]
+    fn beating_terrynator_opens_his_nightmare() {
+        let nightmare = crate::bot::SHADOWS.iter().find(|p| p.portrait == "terrynator_nightmare").unwrap();
+        let terry = crate::bot::SHADOWS.iter().position(|p| p.portrait == "terrynator").unwrap();
+        let mut p = Progress::default();
+        assert!(!p.shadow_unlocked(nightmare));
+        assert!(p.shadow_unlocked(&crate::bot::SHADOWS[terry]));
+        p.finish(&run(RunKind::Shadow { shadow: terry, won: false, time: 60.0 }), Some("terrynator"));
+        assert!(!p.shadow_unlocked(nightmare), "a loss doesn't open it");
+        p.finish(&run(RunKind::Shadow { shadow: terry, won: true, time: 90.0 }), Some("terrynator"));
+        assert!(p.shadow_unlocked(nightmare));
     }
 
     #[test]

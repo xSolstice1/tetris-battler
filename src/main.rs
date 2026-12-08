@@ -17,6 +17,7 @@ mod online;
 mod party;
 mod piece;
 mod progress;
+mod quiz;
 mod render;
 mod scene;
 mod settings;

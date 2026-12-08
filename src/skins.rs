@@ -196,10 +196,14 @@ pub enum Palette {
     Vivid,
     /// Luoyi Angel's soft pastels.
     Halo,
+    /// Terrynator's chalkboard: dusty chalk colours.
+    Chalk,
+    /// Terrynator Nightmare's corrupted neon.
+    Glitch,
 }
 
 impl Palette {
-    pub const ALL: [Palette; 4] = [Palette::Guideline, Palette::Contrast, Palette::Vivid, Palette::Halo];
+    pub const ALL: [Palette; 6] = [Palette::Guideline, Palette::Contrast, Palette::Vivid, Palette::Halo, Palette::Chalk, Palette::Glitch];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -207,6 +211,8 @@ impl Palette {
             Palette::Contrast => "contrast",
             Palette::Vivid => "vivid",
             Palette::Halo => "halo",
+            Palette::Chalk => "chalk",
+            Palette::Glitch => "glitch",
         }
     }
 
@@ -216,6 +222,8 @@ impl Palette {
             Palette::Contrast => "CONTRAST",
             Palette::Vivid => "VIVID",
             Palette::Halo => "HALO",
+            Palette::Chalk => "CHALK",
+            Palette::Glitch => "GLITCH",
         }
     }
 
@@ -225,6 +233,8 @@ impl Palette {
             Palette::Guideline | Palette::Contrast => Unlock::Free,
             Palette::Vivid => Unlock::Level(5),
             Palette::Halo => Unlock::Beat("luoyi_angel"),
+            Palette::Chalk => Unlock::Beat("terrynator"),
+            Palette::Glitch => Unlock::Beat("terrynator_nightmare"),
         }
     }
 
@@ -235,6 +245,8 @@ impl Palette {
             Palette::Contrast => [0x56b4e9, 0xf0e442, 0xcc79a7, 0x009e73, 0xd55e00, 0x0072b2, 0xe69f00],
             Palette::Vivid => [0x00f0ff, 0xffe600, 0xb026ff, 0x2bff4a, 0xff1f4b, 0x2958ff, 0xff7b00],
             Palette::Halo => [0xa8eef0, 0xffeaa0, 0xdcb8ff, 0xb8efb4, 0xffb6c4, 0xaec8ff, 0xffcf9e],
+            Palette::Chalk => [0x8ccfd9, 0xe8d58a, 0xb59ad6, 0x9cc98a, 0xd98f8f, 0x8fa8d9, 0xd9a77a],
+            Palette::Glitch => [0x00ffd0, 0xd4ff00, 0xff00c8, 0x39ff14, 0xff2a2a, 0x2a7bff, 0xff8c00],
         }
     }
 }

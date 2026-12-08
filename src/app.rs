@@ -133,6 +133,8 @@ struct Session {
     my_name: String,
     names: Vec<(String, String)>,
     next_party: Option<(u64, Vec<(String, String)>)>,
+    /// The pointer was set over a quiz option (put back once the question closes).
+    quiz_cursor: bool,
 }
 
 impl Session {
@@ -168,6 +170,7 @@ impl Session {
             my_name: String::new(),
             names: Vec::new(),
             next_party: None,
+            quiz_cursor: false,
         }
     }
 
@@ -209,6 +212,7 @@ impl Session {
             my_name: String::new(),
             names: Vec::new(),
             next_party: None,
+            quiz_cursor: false,
         }
     }
 
@@ -322,12 +326,34 @@ impl Session {
             }
         }
 
-        if self.live() {
+        let frozen = self.versus.as_ref().is_some_and(Versus::field_frozen);
+        let inverted = self.versus.as_ref().is_some_and(Versus::controls_inverted);
+        if self.live() && frozen {
+            // A question covers the field: the piece waits (no gravity, no lock, no keys)
+            // while the clock runs, until it's answered (1-4, or a click / tap) or runs out.
+            self.input.reset();
+            let options = self.versus.as_ref().and_then(|v| v.quiz.as_ref()).and_then(|q| q.open.as_ref()).map_or(0, |o| o.question.options.len());
+            let hit = render::quiz_hit(Vec2::from(mouse_position()), options);
+            set_mouse_cursor(if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+            self.quiz_cursor = true;
+            let keys = [(KeyCode::Key1, KeyCode::Kp1), (KeyCode::Key2, KeyCode::Kp2), (KeyCode::Key3, KeyCode::Kp3), (KeyCode::Key4, KeyCode::Kp4)];
+            let key = keys.iter().take(options).position(|&(a, b)| is_key_pressed(a) || is_key_pressed(b));
+            let click = hit.filter(|_| is_mouse_button_pressed(MouseButton::Left));
+            if let (Some(i), Some(vs)) = (key.or(click), &mut self.versus) {
+                vs.answer(i, &mut self.game);
+            }
+            self.game.idle(dt);
+        } else if self.live() {
+            if std::mem::take(&mut self.quiz_cursor) {
+                set_mouse_cursor(CursorIcon::Default);
+            }
             // IRS / IHS: keys already held (not just pressed) apply as the next piece spawns.
+            // (The invert glitch swaps the rotations here too.)
+            let (cw, ccw) = if inverted { (Bind::RotateCcw, Bind::RotateCw) } else { (Bind::RotateCw, Bind::RotateCcw) };
             self.game.initial = crate::game::Initial {
-                rotate: if self.input.held(Bind::RotateCw) {
+                rotate: if self.input.held(cw) {
                     Some(true)
-                } else if self.input.held(Bind::RotateCcw) {
+                } else if self.input.held(ccw) {
                     Some(false)
                 } else {
                     None
@@ -335,10 +361,12 @@ impl Session {
                 hold: self.input.held(Bind::Hold),
             };
             for action in self.input.poll(dt) {
-                self.game.apply(action);
+                self.game.apply(if inverted { crate::quiz::invert(action) } else { action });
             }
             self.game.stats.key_presses = self.input.presses();
             self.game.tick(dt);
+        } else if std::mem::take(&mut self.quiz_cursor) {
+            set_mouse_cursor(CursorIcon::Default);
         }
         for event in self.game.take_events() {
             if let Some(battle) = &mut self.battle {
@@ -358,6 +386,7 @@ impl Session {
                 self.scene.on_versus(&event);
                 match event {
                     VsEvent::Won => audio.handle_battle(&BattleEvent::Defeated { tier: 0 }),
+                    VsEvent::Quiz(e) => audio.quiz(&e),
                     // Topping out already played the field's own sting.
                     VsEvent::Lost | VsEvent::Go | VsEvent::Sent { .. } | VsEvent::Received { .. } => {}
                 }
@@ -590,7 +619,7 @@ impl App {
                 Entry::Play(Mode::Battler) => Some(Track::Battler),
                 _ => None,
             },
-            Screen::Select { selected } => Some(Track::shadow(selected, SHADOWS.len())),
+            Screen::Select { selected } => Some(Track::shadow(SHADOWS[selected].tier)),
             Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
         };
         if let Some(track) = next {
@@ -607,8 +636,8 @@ impl App {
         let track = match s.mode {
             Mode::Classic => Track::Classic,
             Mode::Battler => Track::Battler,
-            Mode::Shadow => Track::shadow(s.shadow, SHADOWS.len()),
-            Mode::Online => Track::shadow(5, SHADOWS.len()),
+            Mode::Shadow => Track::shadow(SHADOWS[s.shadow.min(SHADOWS.len() - 1)].tier),
+            Mode::Online => Track::shadow(5),
         };
         Mood::play(track, &s.game, s.battle.as_ref(), s.versus.as_ref(), s.paused)
     }
@@ -964,7 +993,9 @@ impl App {
         if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::W) {
             *selected = (*selected + count - 1) % count;
         }
-        if clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+        // A locked shadow (beat the one before it first) can't be picked.
+        let open = self.progress.shadow_unlocked(&SHADOWS[*selected]);
+        if open && (clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)) {
             set_mouse_cursor(CursorIcon::Default);
             return Some(Screen::Play(Box::new(Session::new(Mode::Shadow, &self.progress.settings, *selected))));
         }

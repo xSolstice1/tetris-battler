@@ -276,7 +276,7 @@ mod chunk_timing {
     #[test]
     #[ignore]
     fn longest_chunks() {
-        for track in [Track::Classic, Track::Battler, Track::shadow(0, 8), Track::shadow(4, 8), Track::shadow(7, 8)] {
+        for track in [Track::Classic, Track::Battler, Track::shadow(0), Track::shadow(4), Track::shadow(7)] {
             let mut r = Render::new(track.song());
             let mut worst = 0.0f64;
             loop {

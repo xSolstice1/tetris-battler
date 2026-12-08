@@ -313,6 +313,19 @@ impl Game {
         self.pending_garbage.iter().map(|g| g.lines).sum()
     }
 
+    /// Forgives up to `lines` of queued garbage, oldest first (a quiz reward). Returns how many.
+    pub fn forgive_garbage(&mut self, lines: u32) -> u32 {
+        self.cancel_garbage(lines)
+    }
+
+    /// Lets `dt` of play time pass with the field frozen (a quiz question is up): the clock
+    /// runs, nothing falls or locks.
+    pub fn idle(&mut self, dt: f32) {
+        if !self.game_over {
+            self.stats.time += dt;
+        }
+    }
+
     /// Drops all incoming garbage (e.g. between battle opponents).
     pub fn clear_pending_garbage(&mut self) {
         self.pending_garbage.clear();

@@ -21,6 +21,7 @@ use macroquad::audio::{PlaySoundParams, Sound, load_sound_from_bytes, play_sound
 use crate::bag::Rng;
 use crate::battle::{BattleEvent, Defeat};
 use crate::game::Event;
+use crate::quiz::{Outcome, QuizEvent};
 use synth::{Voice, Wave, bell, encode_wav, lowpass, mix, noise, normalize, note};
 
 /// Combo chimes climb a major pentatonic scale, one step per combo.
@@ -344,6 +345,26 @@ impl Audio {
             BattleEvent::Lost(Defeat::Timeout) => self.play(|b| &b.game_over, 0.7),
             // The field's own GameOver event already played the sting.
             BattleEvent::Lost(Defeat::ToppedOut) => {}
+        }
+    }
+
+    /// Terrynator's quiz: a chime as a question pops up, a bright combo run for a right
+    /// answer, a thud for a wrong one or running out, a growl as a glitch is announced.
+    pub fn quiz(&self, event: &QuizEvent) {
+        match event {
+            QuizEvent::Asked => self.play(|b| &b.level_up, 0.35),
+            QuizEvent::Closed(Outcome::Correct) => {
+                self.play(|b| &b.combo[COMBO_STEPS - 1], 0.6);
+                self.play(|b| &b.clear[1], 0.45);
+            }
+            QuizEvent::Closed(Outcome::Recovered) => self.play(|b| &b.combo[2], 0.5),
+            QuizEvent::Wrong | QuizEvent::Closed(Outcome::Timeout) => {
+                self.play(|b| &b.monster_hit, 0.5);
+                self.play(|b| &b.garbage_warn, 0.4);
+            }
+            QuizEvent::GlitchWarning(_) => self.play(|b| &b.monster_roar, 0.4),
+            QuizEvent::GlitchStarted(_) => self.play(|b| &b.t_spin, 0.45),
+            QuizEvent::GlitchEnded => {}
         }
     }
 

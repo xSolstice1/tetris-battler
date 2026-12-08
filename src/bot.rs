@@ -10,6 +10,7 @@ use crate::bag::Rng;
 use crate::board::{Board, Cell, HIDDEN_ROWS, TOTAL_ROWS, WIDTH};
 use crate::game::{Action, Active, Game, attack_for};
 use crate::piece::PieceKind;
+use crate::quiz::{GlitchRules, Rules};
 
 /// How a shadow plays.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,10 +43,16 @@ pub struct Profile {
     pub color: u32,
     /// Portrait art key (assets/portraits/<key>.png).
     pub portrait: &'static str,
+    /// Difficulty tier (XP for a win, which music plays): the easiest is 0.
+    pub tier: u32,
+    /// Locked until the shadow with this portrait key has been beaten.
+    pub unlock: Option<&'static str>,
+    /// Quizzes the player mid-match (Terrynator).
+    pub quiz: Option<Rules>,
 }
 
 /// Easiest first.
-pub const SHADOWS: [Profile; 8] = [
+pub const SHADOWS: [Profile; 10] = [
     Profile {
         name: "JIANJIE THE SLOTH",
         blurb: "In no hurry. None at all. For your very first match.",
@@ -62,6 +69,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0xb08d6a,
         portrait: "jianjie",
+        tier: 0,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "LUOYI ANGEL",
@@ -79,6 +89,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0xf4e3a1,
         portrait: "luoyi_angel",
+        tier: 1,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "ZHUANG HAO 哥哥",
@@ -95,6 +108,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0x6fdc8c,
         portrait: "zhuang_hao",
+        tier: 2,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "LUOYI",
@@ -111,6 +127,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0x7fd8ff,
         portrait: "luoyi",
+        tier: 3,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "LUOYI EXTREME",
@@ -127,6 +146,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0xff6a3c,
         portrait: "luoyi_extreme",
+        tier: 4,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "DEON",
@@ -144,6 +166,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0x5cdb5c,
         portrait: "deon",
+        tier: 5,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "DEON EXTREME",
@@ -161,6 +186,9 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: false,
         color: 0xc061ff,
         portrait: "deon_extreme",
+        tier: 6,
+        unlock: None,
+        quiz: None,
     },
     Profile {
         name: "DEON NIGHTMARE",
@@ -178,6 +206,57 @@ pub const SHADOWS: [Profile; 8] = [
         pc_search: true,
         color: 0xff3b1f,
         portrait: "deon_nightmare",
+        tier: 7,
+        unlock: None,
+        quiz: None,
+    },
+    Profile {
+        name: "TERRYNATOR",
+        blurb: "Slow hands, sharp mind. Answer his questions or eat the lines.",
+        rank: "QUIZ",
+        // 0.6-0.7 PPS: the danger is the questions, not the pace.
+        ppm: (36.0, 42.0),
+        key_gap: 0.12,
+        sloppy: 0.25,
+        misdrop: 0.01,
+        // Clears as it goes (no quad stacking): his garbage is light, his questions aren't.
+        stacks_for_quads: false,
+        holds: true,
+        lookahead: false,
+        spins: false,
+        pc_search: false,
+        color: 0x39ff6a,
+        portrait: "terrynator",
+        tier: 3,
+        unlock: None,
+        quiz: Some(Rules { first: 6.0, every: (9.0, 12.0), answer_time: 10.0, trivia: 0.5, hard_maths: 0.0, glitches: None }),
+    },
+    Profile {
+        name: "TERRYNATOR NIGHTMARE",
+        blurb: "Harder sums, faster questions, and your field glitches.",
+        rank: "QUIZ NIGHTMARE",
+        // About 0.8 PPS.
+        ppm: (45.0, 51.0),
+        key_gap: 0.1,
+        sloppy: 0.06,
+        misdrop: 0.0,
+        stacks_for_quads: true,
+        holds: true,
+        lookahead: false,
+        spins: false,
+        pc_search: false,
+        color: 0xb4ff2e,
+        portrait: "terrynator_nightmare",
+        tier: 6,
+        unlock: Some("terrynator"),
+        quiz: Some(Rules {
+            first: 5.0,
+            every: (7.0, 10.0),
+            answer_time: 8.0,
+            trivia: 0.4,
+            hard_maths: 0.6,
+            glitches: Some(GlitchRules { first: 14.0, every: (12.0, 18.0), warning: 1.2, flip_time: 4.0, invert_time: 5.0, both_after: 120.0, both_share: 0.25 }),
+        }),
     },
 ];
 
@@ -1049,6 +1128,28 @@ mod tests {
             pcs += g.stats.perfect_clears;
         }
         assert!(pcs >= 4, "only {pcs} perfect clears in 8 minutes");
+    }
+
+    /// Terrynator plays at 0.6-0.7 PPS; his Nightmare at about 0.8.
+    #[test]
+    fn terrynators_keep_their_pace() {
+        for (i, pps) in [(8, 0.6..=0.7), (9, 0.74..=0.86)] {
+            assert!(SHADOWS[i].quiz.is_some(), "{} quizzes", SHADOWS[i].name);
+            for seed in 1..=3 {
+                let g = solo(SHADOWS[i], 240.0, seed);
+                assert!(!g.game_over, "{} seed {seed}: topped out alone", SHADOWS[i].name);
+                let got = g.stats.pps().unwrap();
+                assert!(pps.contains(&got), "{} seed {seed}: {got:.2} PPS", SHADOWS[i].name);
+            }
+        }
+    }
+
+    #[test]
+    fn terrynator_nightmare_is_locked_behind_terrynator_and_glitches() {
+        let nightmare = SHADOWS.iter().find(|p| p.portrait == "terrynator_nightmare").unwrap();
+        assert_eq!(nightmare.unlock, Some("terrynator"));
+        assert!(nightmare.quiz.is_some_and(|q| q.glitches.is_some()));
+        assert!(SHADOWS.iter().filter_map(|p| p.unlock).all(|key| SHADOWS.iter().any(|p| p.portrait == key)));
     }
 
     /// Jianjie plays about 10 pieces a minute.

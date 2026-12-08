@@ -661,7 +661,26 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
     let red = hex(0xff3b4f);
 
     // Field frame (flashes with the last clear's colour, red in danger) and background.
-    let frame = mix_colors(fx.border_color(hex(theme.frame)), red, danger * (0.45 + 0.55 * pulse));
+    let mut frame = mix_colors(fx.border_color(hex(theme.frame)), red, danger * (0.45 + 0.55 * pulse));
+    // Nightmare glitches: the frame flickers in the shadow's colour while one is announced
+    // or on, and the whole field turns upside down for a flip.
+    if let Some(vs) = versus {
+        let accent = hex(vs.profile.color);
+        if vs.glitch_warning().is_some() {
+            let flash = if still { 0.7 } else { 0.5 + 0.5 * (get_time() as f32 * 18.0).sin() };
+            frame = mix_colors(frame, accent, flash);
+        } else if vs.controls_inverted() || vs.flip() > 0.0 {
+            frame = mix_colors(frame, accent, 0.6);
+        }
+    }
+    let flip = versus.map_or(0.0, Versus::flip);
+    let turned = flip > 0.0;
+    if turned {
+        // Motion off: no turning animation, just upside down.
+        let k = if still { 1.0 } else { flip };
+        let eased = k * k * (3.0 - 2.0 * k);
+        set_camera(&v.turned(BOARD_X + BOARD_W / 2.0, BOARD_Y + BOARD_H / 2.0, std::f32::consts::PI * eased, 1.0 - 0.12 * (std::f32::consts::PI * k).sin()));
+    }
     if danger > 0.0 {
         // A soft red glow around the field.
         for (i, a) in [(14.0, 0.06), (9.0, 0.1), (5.0, 0.16)] {
@@ -746,6 +765,9 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
             v.outline(px + 3.0, py + 3.0, CELL - 6.0, CELL - 6.0, 3.0, with_alpha(c, a));
         }
     }
+    if turned {
+        set_default_camera();
+    }
 
     // Title + hold + stats on the left.
     ui::text_shadow(&v, "BLOCK", LEFT_X, 40.0, 34.0, hex(ui::GOLD));
@@ -780,7 +802,7 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
     // Live performance stats.
     let s = &game.stats;
     let live = [
-        ("TIME", stats::clock(s.time)),
+        ("SURVIVED", stats::clock(s.time)),
         ("PIECES", s.pieces.to_string()),
         ("PPS", stats::fmt_rate(s.pps(), 2)),
         ("APM", stats::fmt_rate(s.apm(), 1)),
@@ -870,9 +892,17 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
             VsPhase::Over { player_won } if fx.death_done() => draw_versus_results(&v, vs, player_won, &game.stats, reward),
             VsPhase::Over { .. } => {}
             VsPhase::Countdown { left } => draw_countdown(&v, vs, left, still),
+            // (Paused: the question hides with the field, so pausing can't buy thinking time.)
             VsPhase::Fighting if paused => draw_pause(&v),
-            VsPhase::Fighting if still => {}
-            VsPhase::Fighting => draw_go(&v, vs),
+            VsPhase::Fighting => {
+                if !still {
+                    draw_go(&v, vs);
+                }
+                if let Some(quiz) = &vs.quiz {
+                    draw_glitch(&v, vs, quiz, still);
+                    draw_quiz(&v, vs, quiz, still);
+                }
+            }
         }
         return;
     }
@@ -1131,24 +1161,25 @@ fn draw_battle_results(v: &View, b: &Battle, stats: &Stats, reward: Option<&Rewa
         Phase::Over(Defeat::Timeout) => "TIME UP",
         _ => "TOPPED OUT",
     };
-    ui::text_shadow_centered(v, title, cx, BOARD_Y + 84.0, 48.0, hex(ui::PINK));
-    ui::caps_centered(v, "BATTLER", cx, BOARD_Y + 108.0, 13.0, hex(ui::TEXT3), 3.0);
+    ui::text_shadow_centered(v, title, cx, BOARD_Y + 78.0, 48.0, hex(ui::PINK));
+    ui::caps_centered(v, "BATTLER", cx, BOARD_Y + 98.0, 13.0, hex(ui::TEXT3), 3.0);
+    survived_pill(v, cx, BOARD_Y + 117.0, stats.time, hex(ui::TEXT2));
 
     // The two headline numbers, side by side.
     let (l, r) = (card.x + 16.0, card.right() - 16.0);
     let tile_w = (r - l - 10.0) / 2.0;
     for (i, (label, value)) in [("DEFEATED", b.defeated.to_string()), ("DAMAGE", b.total_damage.to_string())].iter().enumerate() {
-        let t = Rect::new(l + i as f32 * (tile_w + 10.0), BOARD_Y + 124.0, tile_w, 72.0);
+        let t = Rect::new(l + i as f32 * (tile_w + 10.0), BOARD_Y + 134.0, tile_w, 68.0);
         ui::panel(v, t, &ui::Panel::well());
-        ui::caps_centered(v, label, t.center().x, t.y + 22.0, 13.0, hex(ui::TEXT2), 2.0);
-        ui::text_shadow_centered(v, value, t.center().x, t.y + 60.0, 36.0, if i == 0 { hex(ui::GOLD) } else { WHITE });
+        ui::caps_centered(v, label, t.center().x, t.y + 21.0, 13.0, hex(ui::TEXT2), 2.0);
+        ui::text_shadow_centered(v, value, t.center().x, t.y + 57.0, 34.0, if i == 0 { hex(ui::GOLD) } else { WHITE });
     }
-    ui::caps(v, "FELL TO", l, BOARD_Y + 224.0, 13.0, hex(ui::TEXT2), 2.0);
+    ui::caps(v, "FELL TO", l, BOARD_Y + 228.0, 13.0, hex(ui::TEXT2), 2.0);
     let fell = format!("{} (lv {})", b.monster.title(), b.monster.tier);
-    v.text_right(&fell, r, BOARD_Y + 224.0, ui::fit(v, &fell, 19.0, r - l - 80.0), hex(b.monster.color));
+    v.text_right(&fell, r, BOARD_Y + 228.0, ui::fit(v, &fell, 19.0, r - l - 80.0), hex(b.monster.color));
 
     let rows = summary_rows(stats);
-    stat_table(v, l, r, BOARD_Y + 244.0, &rows[2..8], 26.0);
+    stat_table(v, l, r, BOARD_Y + 246.0, &rows[2..8], 26.0);
     if let Some(rw) = reward {
         draw_reward(v, rw, BOARD_Y + 440.0);
     }
@@ -1214,10 +1245,20 @@ fn draw_reward(v: &View, r: &Reward, top: f32) {
     v.text(&line, tx, card.y + 40.0, ui::fit(v, &line, 18.0, tw), WHITE);
 }
 
+/// "SURVIVED 1:23": how long a run lasted, worded the same on every results screen.
+fn survived_label(secs: f32) -> String {
+    format!("SURVIVED {}", stats::clock(secs))
+}
+
+/// The survival time as a chip centred on (cx, cy).
+fn survived_pill(v: &View, cx: f32, cy: f32, secs: f32, color: Color) {
+    ui::pill_centered(v, cx, cy, &survived_label(secs), 12.0, color, ui::Pill::Soft);
+}
+
 /// End-of-run numbers, shared by both result screens.
 fn summary_rows(s: &Stats) -> Vec<(&'static str, String)> {
     vec![
-        ("time", stats::clock(s.time)),
+        ("survived", stats::clock(s.time)),
         ("lines", s.lines.to_string()),
         ("pieces", s.pieces.to_string()),
         ("PPS", stats::fmt_rate(s.pps(), 2)),
@@ -1235,13 +1276,14 @@ fn summary_rows(s: &Stats) -> Vec<(&'static str, String)> {
 fn draw_classic_results(v: &View, game: &Game, reward: Option<&Reward>) {
     let card = results_card(v, hex(ui::GOLD));
     let cx = card.center().x;
-    ui::text_shadow_centered(v, "GAME OVER", cx, BOARD_Y + 84.0, 48.0, WHITE);
-    ui::caps_centered(v, "SCORE", cx, BOARD_Y + 114.0, 13.0, hex(ui::TEXT2), 3.0);
+    ui::text_shadow_centered(v, "GAME OVER", cx, BOARD_Y + 80.0, 48.0, WHITE);
+    survived_pill(v, cx, BOARD_Y + 102.0, game.stats.time, hex(ui::TEXT2));
+    ui::caps_centered(v, "SCORE", cx, BOARD_Y + 130.0, 13.0, hex(ui::TEXT2), 3.0);
     let score = game.score.to_string();
-    ui::radial(v, cx, BOARD_Y + 142.0, 110.0, 26.0, with_alpha(hex(ui::GOLD), 0.16), with_alpha(hex(ui::GOLD), 0.0));
-    ui::text_shadow_centered(v, &score, cx, BOARD_Y + 160.0, 46.0, hex(ui::GOLD));
+    ui::radial(v, cx, BOARD_Y + 152.0, 110.0, 26.0, with_alpha(hex(ui::GOLD), 0.16), with_alpha(hex(ui::GOLD), 0.0));
+    ui::text_shadow_centered(v, &score, cx, BOARD_Y + 168.0, 42.0, hex(ui::GOLD));
     let rows = summary_rows(&game.stats);
-    stat_table(v, card.x + 18.0, card.right() - 18.0, BOARD_Y + 180.0, &rows, 21.0);
+    stat_table(v, card.x + 18.0, card.right() - 18.0, BOARD_Y + 184.0, &rows, 21.0);
     if let Some(r) = reward {
         draw_reward(v, r, BOARD_Y + 448.0);
     }
@@ -1298,6 +1340,8 @@ fn portrait(key: &str) -> Option<Texture2D> {
         "luoyi_extreme" => include_bytes!("../assets/portraits/luoyi_extreme.png"),
         "deon_extreme" => include_bytes!("../assets/portraits/deon_extreme.png"),
         "deon_nightmare" => include_bytes!("../assets/portraits/deon_nightmare.png"),
+        "terrynator" => include_bytes!("../assets/portraits/terrynator.png"),
+        "terrynator_nightmare" => include_bytes!("../assets/portraits/terrynator_nightmare.png"),
         _ => return None,
     };
     CACHE.with(|c| {
@@ -1546,7 +1590,7 @@ fn draw_party_results(v: &View, vs: &Versus, mine: &Stats, reward: Option<&Rewar
     // How long we lasted (the clock runs on while we watch the others).
     let lasted = party.my_survived.unwrap_or(party.clock);
     ui::caps_centered(v, &format!("OF {} PLAYERS", party.players()), cx, BOARD_Y + 116.0, 13.0, hex(ui::TEXT2), 2.5);
-    ui::pill_centered(v, cx, BOARD_Y + 135.0, &format!("SURVIVED {}", stats::clock(lasted)), 12.0, if won { hex(ui::GOLD) } else { hex(ui::TEXT2) }, ui::Pill::Soft);
+    survived_pill(v, cx, BOARD_Y + 135.0, lasted, if won { hex(ui::GOLD) } else { hex(ui::TEXT2) });
     let line = format!("{} PPS   ·   {} APM   ·   {} SENT", stats::fmt_rate(mine.pps(), 2), stats::fmt_rate(mine.apm(), 1), vs.sent);
     v.text_centered(&line, cx, BOARD_Y + 166.0, 16.0, hex(ui::TEXT2));
 
@@ -1721,6 +1765,206 @@ fn draw_go(v: &View, vs: &Versus) {
     ui::text_shadow_centered(v, "GO!", cx, cy + 30.0, 90.0 + 40.0 * k, with_alpha(gold, 1.0 - k));
 }
 
+/// Draws through a fixed matrix (see `View::turned`).
+struct Turned(Mat4);
+
+impl Camera for Turned {
+    fn matrix(&self) -> Mat4 {
+        self.0
+    }
+    fn depth_enabled(&self) -> bool {
+        false
+    }
+    fn render_pass(&self) -> Option<RenderPass> {
+        None
+    }
+    fn viewport(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+}
+
+/// The quiz card over the player's field (virtual canvas, battle width).
+const QUIZ_CARD: Rect = Rect { x: BOARD_X + 10.0, y: BOARD_Y + 54.0, w: BOARD_W - 20.0, h: 540.0 };
+const QUIZ_OPTION_H: f32 = 52.0;
+const QUIZ_OPTION_GAP: f32 = 10.0;
+
+/// Answer `i`'s button on the quiz card.
+fn quiz_option_rect(i: usize) -> Rect {
+    let c = QUIZ_CARD;
+    Rect::new(c.x + 16.0, c.y + 268.0 + i as f32 * (QUIZ_OPTION_H + QUIZ_OPTION_GAP), c.w - 32.0, QUIZ_OPTION_H)
+}
+
+/// Which of `options` answers (if any) is under `screen_pos` while a question is up.
+pub fn quiz_hit(screen_pos: Vec2, options: usize) -> Option<usize> {
+    let p = View::fit_window(Vec2::ZERO, BATTLE_W).to_virtual(screen_pos);
+    (0..options).find(|&i| quiz_option_rect(i).contains(p))
+}
+
+/// Splits `t` into lines no wider than `width` at `size`.
+fn wrap(v: &View, t: &str, size: f32, width: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in t.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if ui::text_w(v, &format!("{line} {word}"), size) <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
+/// A question over the player's field: who asks, a draining timer, the question and four
+/// answers (keys 1-4 or a click / tap). It pops in, shakes on a wrong pick (struck out),
+/// and once it closes a word says how it went.
+fn draw_quiz(v: &View, vs: &Versus, quiz: &crate::quiz::Quiz, still: bool) {
+    use crate::quiz::Outcome;
+    let accent = hex(vs.profile.color);
+    let cx = BOARD_X + BOARD_W / 2.0;
+    let Some(open) = &quiz.open else {
+        // How the last one went, rising over the top of the field for a moment.
+        if let Some((outcome, since)) = quiz.last {
+            let k = since / crate::quiz::FEEDBACK_TIME;
+            if k < 1.0 {
+                let (word, note, color) = match outcome {
+                    Outcome::Correct => ("CORRECT!", "nice one", hex(ui::GREEN)),
+                    Outcome::Recovered => ("GOT IT", "back to it", hex(ui::CYAN)),
+                    Outcome::Timeout => ("TIME UP!", "+1 garbage line", hex(ui::PINK)),
+                };
+                let rise = if still { 0.0 } else { 30.0 * k };
+                let a = (1.0 - k).min(0.3) / 0.3;
+                let y = BOARD_Y + 150.0 - rise;
+                ui::radial(v, cx, y - 14.0, 140.0, 40.0, with_alpha(color, 0.25 * a), with_alpha(color, 0.0));
+                ui::text_shadow_centered(v, word, cx, y, 44.0, with_alpha(color, a));
+                ui::caps_centered(v, note, cx, y + 24.0, 13.0, with_alpha(WHITE, 0.8 * a), 2.0);
+            }
+        }
+        return;
+    };
+    let t = get_time() as f32;
+    // Pop in: a quick slide up and settle; a wrong pick shakes the card.
+    let pop = (open.age / 0.25).min(1.0);
+    let slide = if still { 0.0 } else { 36.0 * (1.0 - pop) * (1.0 - pop) };
+    let shake = if still || open.since_wrong > 0.35 { 0.0 } else { (1.0 - open.since_wrong / 0.35) * (t * 70.0).sin() * 8.0 };
+    let (dx, dy) = (shake, slide);
+
+    // The field is covered: it's waiting for the answer.
+    ui::fill(v, Rect::new(BOARD_X, BOARD_Y, BOARD_W, BOARD_H), 0.0, Color::new(0.02, 0.03, 0.05, 0.86 * pop.max(0.4)), Color::new(0.02, 0.03, 0.05, 0.94 * pop.max(0.4)));
+    let card = Rect::new(QUIZ_CARD.x + dx, QUIZ_CARD.y + dy, QUIZ_CARD.w, QUIZ_CARD.h);
+    let hurt = if open.since_wrong < 0.5 { 1.0 - open.since_wrong / 0.5 } else { 0.0 };
+    let edge = mix_colors(accent, hex(ui::PINK), hurt);
+    ui::glow(v, card, 14.0, 16.0 + 10.0 * (1.0 - pop), with_alpha(edge, 0.22 + 0.3 * (1.0 - pop) + 0.3 * hurt));
+    ui::panel(v, card, &ui::Panel::card().radius(14.0).tint(edge, 0.08));
+    ui::stroke(v, card, 14.0, 1.5, with_alpha(edge, 0.7));
+
+    // Who asks, and what kind of question.
+    let face = 44.0;
+    let (fx, fy) = (card.x + 16.0, card.y + 14.0);
+    draw_portrait(v, &vs.profile, fx, fy, face, WHITE);
+    ui::caps(v, "QUESTION", fx + face + 12.0, fy + 18.0, 12.0, hex(ui::TEXT2), 2.0);
+    v.text(&format!("#{}", quiz.asked), fx + face + 12.0, fy + 41.0, 22.0, accent);
+    let kind = if open.question.maths { "MATHS" } else { "TRIVIA" };
+    ui::pill_right(v, card.right() - 16.0, fy + 14.0, kind, 11.0, accent, ui::Pill::Solid);
+
+    // The timer: a bar draining green to red, with the seconds.
+    let total = quiz.rules.answer_time;
+    let frac = (open.left / total).clamp(0.0, 1.0);
+    let urgent = open.left < 3.0;
+    let bar_color = if frac > 0.5 { mix_colors(hex(ui::GOLD), hex(ui::GREEN), (frac - 0.5) * 2.0) } else { mix_colors(hex(ui::PINK), hex(ui::GOLD), frac * 2.0) };
+    let throb = if urgent && !still { 0.75 + 0.25 * (t * 14.0).sin() } else { 1.0 };
+    let bar = Rect::new(card.x + 16.0, card.y + 72.0, card.w - 32.0, 10.0);
+    ui::progress(v, bar, frac, &ui::Bar::new(with_alpha(bar_color, throb), with_alpha(mix_colors(bar_color, WHITE, 0.3), throb)).glow(0.8));
+    ui::caps_right(v, &format!("{:.1}s", open.left.max(0.0)), card.right() - 16.0, card.y + 100.0, 13.0, if urgent { hex(ui::PINK) } else { hex(ui::TEXT2) }, 1.0);
+    ui::caps(v, "FIELD FROZEN", card.x + 16.0, card.y + 100.0, 11.0, hex(ui::TEXT3), 2.0);
+
+    // The question: a sum big, trivia wrapped.
+    let area = Rect::new(card.x + 18.0, card.y + 112.0, card.w - 36.0, 140.0);
+    if open.question.maths {
+        let size = ui::fit(v, &open.question.prompt, 44.0, area.w);
+        ui::text_shadow_centered(v, &open.question.prompt, area.center().x, area.center().y + size * 0.35, size, WHITE);
+    } else {
+        let mut size = 24.0;
+        let mut lines = wrap(v, &open.question.prompt, size, area.w);
+        while lines.len() > 4 && size > 15.0 {
+            size -= 2.0;
+            lines = wrap(v, &open.question.prompt, size, area.w);
+        }
+        let line_h = size * 1.3;
+        let top = area.center().y - line_h * lines.len() as f32 / 2.0 + size * 0.8;
+        for (i, line) in lines.iter().enumerate() {
+            ui::text_shadow_centered(v, line, area.center().x, top + i as f32 * line_h, size, WHITE);
+        }
+    }
+
+    // The answers.
+    let hover = quiz_hit(Vec2::from(mouse_position()), open.question.options.len());
+    for (i, option) in open.question.options.iter().enumerate() {
+        let r0 = quiz_option_rect(i);
+        let r = Rect::new(r0.x + dx, r0.y + dy, r0.w, r0.h);
+        let struck = open.wrong.contains(&i);
+        if struck {
+            ui::fill(v, r, 10.0, with_alpha(hex(ui::PINK), 0.12), with_alpha(hex(ui::PINK), 0.06));
+            ui::stroke(v, r, 10.0, 1.0, with_alpha(hex(ui::PINK), 0.35));
+        } else {
+            ui::button_bg(v, r, 10.0, ui::State::new(false, hover == Some(i)), accent);
+        }
+        let kw = ui::keycap(v, r.x + 12.0, r.center().y, &(i + 1).to_string(), 15.0);
+        let tx = r.x + 12.0 + kw + 14.0;
+        let size = ui::fit(v, option, 22.0, r.right() - 14.0 - tx);
+        let color = if struck { hex(ui::TEXT3) } else { WHITE };
+        v.text(option, tx, ui::baseline(r.center().y, size), size, color);
+        if struck {
+            let w = ui::text_w(v, option, size);
+            v.rect(tx - 3.0, r.center().y - 1.0, w + 6.0, 2.0, hex(ui::PINK));
+            ui::caps_right(v, "+1 LINE", r.right() - 14.0, ui::baseline(r.center().y, 11.0), 11.0, hex(ui::PINK), 1.5);
+        }
+    }
+    ui::hints(v, card.center().x, card.bottom() - 22.0, &[("1-4", "or tap to answer")], 13.0);
+}
+
+/// Nightmare's glitches: a flashing warning a moment before one hits, then a chip over the
+/// field saying what's wrong and for how long.
+fn draw_glitch(v: &View, vs: &Versus, quiz: &crate::quiz::Quiz, still: bool) {
+    use crate::quiz::GlitchState;
+    let accent = hex(vs.profile.color);
+    let cx = BOARD_X + BOARD_W / 2.0;
+    let t = get_time() as f32;
+    if let Some((glitch, left)) = vs.glitch_warning() {
+        let blink = if still { 1.0 } else { 0.55 + 0.45 * (t * 16.0).sin() };
+        let jitter = if still { 0.0 } else { ((t * 53.0).sin() * 3.0).round() };
+        let band = Rect::new(BOARD_X + 14.0, BOARD_Y + 40.0, BOARD_W - 28.0, 78.0);
+        ui::glow(v, band, 12.0, 14.0, with_alpha(accent, 0.3 * blink));
+        ui::panel(v, band, &ui::Panel::card().radius(12.0).tint(accent, 0.2));
+        ui::stroke(v, band, 12.0, 1.5, with_alpha(accent, blink));
+        ui::caps_centered(v, "GLITCH", cx, band.y + 22.0, 12.0, hex(ui::TEXT2), 4.0);
+        ui::text_shadow_centered(v, glitch.warning(), cx + jitter, band.y + 54.0, ui::fit(v, glitch.warning(), 32.0, band.w - 30.0), with_alpha(accent, blink.max(0.6)));
+        let total = quiz.rules.glitches.map_or(1.0, |g| g.warning);
+        let frac = (left / total).clamp(0.0, 1.0);
+        v.rect(band.x + 14.0, band.bottom() - 12.0, (band.w - 28.0) * frac, 3.0, accent);
+        return;
+    }
+    if let Some(GlitchState::Active { glitch, left, total }) = quiz.glitch {
+        let label = match glitch {
+            crate::quiz::Glitch::Flip => "UPSIDE DOWN",
+            crate::quiz::Glitch::Invert => "CONTROLS SWAPPED",
+            crate::quiz::Glitch::Both => "FLIPPED + SWAPPED",
+        };
+        // Above the field, clear of the stack.
+        let w = ui::pill_w(v, label, 12.0);
+        let y = BOARD_Y - 26.0;
+        ui::pill(v, cx - w / 2.0, y, label, 12.0, accent, ui::Pill::Solid);
+        let frac = (left / total).clamp(0.0, 1.0);
+        v.rect(cx - w / 2.0, y + 14.0, w * frac, 3.0, accent);
+        if glitch.inverts() {
+            // Arrows that point the way the keys now go.
+            let arrow_y = y;
+            ui::chevron(v, cx - w / 2.0 - 16.0, arrow_y, 8.0, 1.0, accent);
+            ui::chevron(v, cx + w / 2.0 + 16.0, arrow_y, 8.0, -1.0, accent);
+        }
+    }
+}
+
 fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: Option<&Reward>) {
     let (title, color) = if won { ("VICTORY", hex(ui::GOLD)) } else { ("DEFEAT", hex(ui::PINK)) };
     let card = results_card(v, color);
@@ -1737,11 +1981,26 @@ fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: O
     ui::text_shadow_centered(v, title, cx, BOARD_Y + 142.0, 52.0, color);
     let vs_line = format!("vs {}", vs.name());
     let rank_w = ui::pill_w(v, vs.profile.rank, 11.0);
-    let line_w = v.measure_mixed(&vs_line, 20.0) + 8.0 + rank_w;
+    // Long names shrink to keep the line (and its rank chip) inside the card.
+    let room = card.w - 28.0 - 8.0 - rank_w;
+    let name_w = v.measure_mixed(&vs_line, 20.0);
+    let size = if name_w > room { 20.0 * room / name_w } else { 20.0 };
+    let line_w = v.measure_mixed(&vs_line, size) + 8.0 + rank_w;
     let lx = cx - line_w / 2.0;
-    v.text_mixed(&vs_line, lx, BOARD_Y + 170.0, 20.0, accent);
+    v.text_mixed(&vs_line, lx, BOARD_Y + 170.0, size, accent);
     ui::pill(v, lx + line_w - rank_w, BOARD_Y + 164.0, vs.profile.rank, 11.0, accent, ui::Pill::Soft);
-    ui::pill_centered(v, cx, BOARD_Y + 190.0, &stats::clock(vs.time), 12.0, hex(ui::TEXT2), ui::Pill::Soft);
+    // How long you lasted (the whole match), and how the quiz went.
+    let survived = survived_label(vs.time);
+    match &vs.quiz {
+        Some(q) => {
+            let quiz = format!("QUIZ {}/{}", q.right, q.asked);
+            let (a, b) = (ui::pill_w(v, &survived, 12.0), ui::pill_w(v, &quiz, 12.0));
+            let x = cx - (a + 8.0 + b) / 2.0;
+            ui::pill(v, x, BOARD_Y + 190.0, &survived, 12.0, if won { hex(ui::GOLD) } else { hex(ui::TEXT2) }, ui::Pill::Soft);
+            ui::pill(v, x + a + 8.0, BOARD_Y + 190.0, &quiz, 12.0, accent, ui::Pill::Soft);
+        }
+        None => ui::pill_centered(v, cx, BOARD_Y + 190.0, &survived, 12.0, if won { hex(ui::GOLD) } else { hex(ui::TEXT2) }, ui::Pill::Soft),
+    }
 
     // You vs them: each value in its own column, the better one bright, and a bar for
     // who came out ahead.
@@ -1798,22 +2057,30 @@ pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>,
         let active = i == selected;
         let hovered = hover == Some(MenuHit::Item(i));
         let accent = hex(p.color);
+        let locked = !progress.shadow_unlocked(p);
         ui::button_bg(&v, r, 9.0, ui::State::new(active, hovered), accent);
         if !active {
             // A sliver of the shadow's colour, so the list reads at a glance.
-            ui::fill(&v, Rect::new(r.x + 5.0, r.y + 14.0, 3.0, r.h - 28.0), 1.5, with_alpha(accent, 0.7), with_alpha(accent, 0.4));
+            ui::fill(&v, Rect::new(r.x + 5.0, r.y + 10.0, 3.0, r.h - 20.0), 1.5, with_alpha(accent, 0.7), with_alpha(accent, 0.4));
         }
-        let face = r.h - 14.0;
-        let (fx, fy) = (r.x + 20.0, r.y + 7.0);
-        draw_portrait(&v, p, fx, fy, face, if active { WHITE } else { Color::new(0.7, 0.7, 0.75, 1.0) });
+        let face = r.h - 10.0;
+        let (fx, fy) = (r.x + 20.0, r.y + 5.0);
+        let tint = if locked { Color::new(0.25, 0.25, 0.28, 1.0) } else if active { WHITE } else { Color::new(0.7, 0.7, 0.75, 1.0) };
+        draw_portrait(&v, p, fx, fy, face, tint);
         ui::stroke(&v, Rect::new(fx - 2.0, fy - 2.0, face + 4.0, face + 4.0), 3.0, 1.0, with_alpha(mix_colors(accent, WHITE, 0.3), if active { 0.9 } else { 0.5 }));
+        if locked {
+            draw_lock(&v, fx + face / 2.0, fy + face / 2.0);
+        }
         let name_x = fx + face + 14.0;
-        let size = if p.name.chars().count() > 8 { 22.0 } else { 26.0 };
-        text_mixed_shadow(&v, p.name, name_x, r.y + 24.0, size, if active { WHITE } else { hex(ui::INK) });
+        let size = if p.name.chars().count() > 8 { 21.0 } else { 25.0 };
+        text_mixed_shadow(&v, p.name, name_x, r.y + r.h * 0.5, size, if active { WHITE } else { hex(ui::INK) });
         // Your record against them, under the name.
         let rec = progress.record(p.portrait);
-        let line_y = r.y + 37.0;
-        if rec.wins + rec.losses == 0 {
+        let line_y = r.y + r.h * 0.76;
+        if let (true, Some(key)) = (locked, p.unlock) {
+            let name = shadows.iter().find(|s| s.portrait == key).map_or(key, |s| s.name);
+            v.text(&format!("beat {name} to unlock"), name_x, ui::baseline(line_y, 14.0), 14.0, hex(ui::ORANGE));
+        } else if rec.wins + rec.losses == 0 {
             v.text("not fought yet", name_x, ui::baseline(line_y, 14.0), 14.0, hex(ui::TEXT3));
         } else {
             let wl = format!("{}W-{}L", rec.wins, rec.losses);
@@ -1822,8 +2089,8 @@ pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>,
                 ui::pill(&v, name_x + w + 6.0, line_y, &format!("BEST {}", stats::clock(t)), 10.0, hex(ui::GOLD), ui::Pill::Soft);
             }
         }
-        ui::pill_right(&v, r.right() - 16.0, r.y + 17.0, p.rank, 11.0, accent, if active { ui::Pill::Solid } else { ui::Pill::Soft });
-        v.text_right(&format!("{:.0}-{:.0} PPM", p.ppm.0, p.ppm.1), r.right() - 16.0, r.y + 42.0, 15.0, hex(ui::TEXT2));
+        ui::pill_right(&v, r.right() - 16.0, r.y + r.h * 0.32, p.rank, 11.0, accent, if active { ui::Pill::Solid } else { ui::Pill::Soft });
+        v.text_right(&format!("{:.0}-{:.0} PPM", p.ppm.0, p.ppm.1), r.right() - 16.0, r.y + r.h * 0.85, 15.0, hex(ui::TEXT2));
     }
     if let Some(p) = shadows.get(selected) {
         // About the focused shadow: the blurb, your bests, what beating them unlocks.
@@ -1861,11 +2128,14 @@ pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>,
             draw_item_swatch(&v, item, progress.skin, tx - ui::text_w(&v, &label, 16.0) - sw - 8.0, line - sw / 2.0, sw);
         }
     }
-    ui::hints(&v, cx, 722.0, &[("Up/Down", "or mouse to choose"), ("Enter", "or click to fight"), ("Esc", "back")], 13.0);
+    let fight = if shadows.get(selected).is_some_and(|p| !progress.shadow_unlocked(p)) { "locked" } else { "or click to fight" };
+    ui::hints(&v, cx, 722.0, &[("Up/Down", "or mouse to choose"), ("Enter", fight), ("Esc", "back")], 13.0);
 }
 
+/// Row `i` of the shadow list: rows shrink to fit every shadow above the details card.
 fn select_item_rect(i: usize) -> Rect {
-    Rect::new(CLASSIC_W / 2.0 - 240.0, 144.0 + i as f32 * 56.0, 480.0, 50.0)
+    let pitch = (450.0 / crate::bot::SHADOWS.len() as f32).min(56.0).floor();
+    Rect::new(CLASSIC_W / 2.0 - 240.0, 144.0 + i as f32 * pitch, 480.0, pitch - 5.0)
 }
 
 /// Which shadow (if any) is under `screen_pos` on the select screen.
@@ -1936,6 +2206,14 @@ impl View {
     }
 
     /// Screen pixels -> virtual coordinates.
+    /// A camera that turns everything drawn through it by `angle` (radians) about the
+    /// virtual point (cx, cy), scaled by `zoom` (the glitch's upside-down field).
+    fn turned(&self, cx: f32, cy: f32, angle: f32, zoom: f32) -> Turned {
+        let c = vec3(self.ox + cx * self.scale, self.oy + cy * self.scale, 0.0);
+        let screen = Mat4::orthographic_rh_gl(0.0, screen_width(), screen_height(), 0.0, -1.0, 1.0);
+        Turned(screen * Mat4::from_translation(c) * Mat4::from_rotation_z(angle) * Mat4::from_scale(vec3(zoom, zoom, 1.0)) * Mat4::from_translation(-c))
+    }
+
     fn to_virtual(&self, p: Vec2) -> Vec2 {
         vec2((p.x - self.ox) / self.scale, (p.y - self.oy) / self.scale)
     }
