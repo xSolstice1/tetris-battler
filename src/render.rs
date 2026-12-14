@@ -642,7 +642,7 @@ fn panel(v: &View, label: &str, x: f32, y: f32, w: f32, h: f32) {
 const STAT_ROW_H: f32 = 68.0;
 
 /// A play session. `reward` is what the finished run earned (shown on the results).
-pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, music_on: bool, opts: &Settings, battle: Option<&Battle>, versus: Option<&Versus>, reward: Option<&Reward>) {
+pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, music_on: bool, opts: &Settings, battle: Option<&Battle>, versus: Option<&Versus>, reward: Option<&Reward>, stage: Option<StageView>) {
     let theme = theme();
     clear_background(hex(theme.backdrop));
     let width = if battle.is_some() || versus.is_some() { BATTLE_W } else { CLASSIC_W };
@@ -774,7 +774,10 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
     ui::text_shadow(&v, "BRAWL", LEFT_X + 88.0, 40.0, 34.0, hex(ui::PINK));
 
     panel(&v, "HOLD", LEFT_X, BOARD_Y, PANEL_W, 100.0);
-    if let Some(kind) = game.hold {
+    if stage.as_ref().is_some_and(|s| s.no_hold) {
+        // A campaign twist: no hold this match.
+        ui::caps_centered(&v, "OFF", LEFT_X + PANEL_W / 2.0, ui::baseline(BOARD_Y + 54.0, 16.0), 16.0, hex(ui::TEXT3), 3.0);
+    } else if let Some(kind) = game.hold {
         let c = if game.hold_used { hex(0x4a5064) } else { piece_color(kind) };
         draw_mini_piece(&v, kind, LEFT_X + PANEL_W / 2.0, BOARD_Y + 50.0, c);
     }
@@ -880,6 +883,9 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
             Some(party) => draw_party_panel(&v, vs, party, still),
             None => draw_versus_panel(&v, vs, scene_still),
         }
+        if let Some(sv) = &stage {
+            draw_stage_banner(&v, sv, vs);
+        }
         scene.draw_shots(&v);
     }
 
@@ -889,7 +895,7 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
     if let Some(vs) = versus {
         match vs.phase {
             VsPhase::Over { .. } if fx.death_done() && vs.party.is_some() => draw_party_results(&v, vs, &game.stats, reward),
-            VsPhase::Over { player_won } if fx.death_done() => draw_versus_results(&v, vs, player_won, &game.stats, reward),
+            VsPhase::Over { player_won } if fx.death_done() => draw_versus_results(&v, vs, player_won, &game.stats, reward, stage.as_ref()),
             VsPhase::Over { .. } => {}
             VsPhase::Countdown { left } => draw_countdown(&v, vs, left, still),
             // (Paused: the question hides with the field, so pausing can't buy thinking time.)
@@ -1965,8 +1971,9 @@ fn draw_glitch(v: &View, vs: &Versus, quiz: &crate::quiz::Quiz, still: bool) {
     }
 }
 
-fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: Option<&Reward>) {
-    let (title, color) = if won { ("VICTORY", hex(ui::GOLD)) } else { ("DEFEAT", hex(ui::PINK)) };
+fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: Option<&Reward>, stage: Option<&StageView>) {
+    let survived = won && vs.survive_left().is_some_and(|l| l <= 0.0) && !vs.shadow.game_over;
+    let (title, color) = if survived { ("SURVIVED", hex(ui::GOLD)) } else if won { ("VICTORY", hex(ui::GOLD)) } else { ("DEFEAT", hex(ui::PINK)) };
     let card = results_card(v, color);
     let cx = card.center().x;
     let accent = hex(vs.profile.color);
@@ -2022,7 +2029,9 @@ fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: O
         ("MAX COMBO", mine.max_combo.to_string(), theirs.max_combo.to_string(), mine.max_combo as f32, theirs.max_combo as f32),
     ];
     let mine_color = hex(ui::CYAN);
-    for (i, (label, a, b, fa, fb)) in rows.iter().enumerate() {
+    // A campaign match keeps the first five rows and shows its stars under them.
+    let shown = if stage.is_some() { 5 } else { rows.len() };
+    for (i, (label, a, b, fa, fb)) in rows.iter().take(shown).enumerate() {
         let y = top + 8.0 + i as f32 * 26.0;
         let cy = y + 11.0;
         let (fa, fb) = (if fa.is_finite() { fa.max(0.0) } else { 0.0 }, if fb.is_finite() { fb.max(0.0) } else { 0.0 });
@@ -2037,10 +2046,17 @@ fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: O
         v.rect(bx, by, split - bx - 1.0, 2.0, with_alpha(mine_color, if fa >= fb { 0.75 } else { 0.35 }));
         v.rect(split + 1.0, by, bx + bw - split - 1.0, 2.0, with_alpha(accent, if fb >= fa { 0.75 } else { 0.35 }));
     }
+    if let Some(sv) = stage {
+        draw_stage_stars(v, sv, top + 8.0 + 5.0 * 26.0 + 10.0);
+    }
     if let Some(r) = reward {
         draw_reward(v, r, BOARD_Y + 432.0);
     }
-    results_hints(v, card, "rematch");
+    match stage {
+        Some(_) if won => ui::hints(v, cx, card.bottom() - 18.0, &[("Enter", "continue"), ("R", "replay"), ("Esc", "map")], 15.0),
+        Some(_) => ui::hints(v, cx, card.bottom() - 18.0, &[("Enter", "try again"), ("Esc", "map")], 15.0),
+        None => results_hints(v, card, "rematch"),
+    }
 }
 
 /// The opponent select screen: one row per shadow (keyboard or mouse), details below.
@@ -2151,9 +2167,9 @@ pub struct MenuItem {
 
 // Menu layout, shared by drawing and mouse hit-testing (virtual coordinates).
 const MENU_ITEM_W: f32 = 420.0;
-const MENU_ITEM_H: f32 = 46.0;
-const MENU_ITEM_GAP: f32 = 10.0;
-const MENU_TOP: f32 = 270.0;
+const MENU_ITEM_H: f32 = 42.0;
+const MENU_ITEM_GAP: f32 = 8.0;
+const MENU_TOP: f32 = 256.0;
 const TOGGLE_W: f32 = 200.0;
 const TOGGLE_H: f32 = 40.0;
 const TOGGLE_GAP: f32 = 20.0;
@@ -3257,6 +3273,266 @@ pub fn draw_online(lobby: &crate::app::Lobby, me: &str, progress: &Progress, hos
             let ly = if party { card.bottom() - 52.0 } else { card.y + 194.0 };
             v.text_mixed(&line, cx - v.measure_mixed(&line, 20.0) / 2.0, ly, 20.0, Color { a: if steady { 1.0 } else { pulse }, ..color });
             v.text_centered("Esc leave", cx, card.bottom() - 20.0, 15.0, hex(ui::TEXT3));
+        }
+    }
+}
+
+// ───────────── Campaign ─────────────
+
+/// A campaign match, as the play screen shows it.
+pub struct StageView {
+    pub stage: usize,
+    pub no_hold: bool,
+    /// Once booked: the stars earned, and whether it was the stage's first clear.
+    pub stars: Option<[bool; 3]>,
+    pub first_clear: bool,
+}
+
+/// A five-pointed star, filled.
+fn star(v: &View, cx: f32, cy: f32, r: f32, color: Color) {
+    let pts: Vec<Vec2> = (0..10)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let rr = if i % 2 == 0 { r } else { r * 0.45 };
+            v.to_screen(cx + a.cos() * rr, cy + a.sin() * rr)
+        })
+        .collect();
+    let c = v.to_screen(cx, cy);
+    for i in 0..10 {
+        draw_triangle(c, pts[i], pts[(i + 1) % 10], color);
+    }
+}
+
+/// A row of three stars, earned ones in gold.
+fn star_row(v: &View, x: f32, cy: f32, r: f32, earned: u8) {
+    for i in 0..3 {
+        let sx = x + r + i as f32 * (r * 2.0 + 4.0);
+        let got = (i as u8) < earned;
+        if got {
+            ui::radial(v, sx, cy, r * 1.6, r * 1.6, with_alpha(hex(ui::GOLD), 0.18), with_alpha(hex(ui::GOLD), 0.0));
+        }
+        star(v, sx, cy, r, if got { hex(ui::GOLD) } else { hex(0x2a3044) });
+    }
+}
+
+/// The three star goals of a stage, as labels.
+fn star_labels(stage: &crate::campaign::Stage) -> [String; 3] {
+    let win = match stage.twist {
+        crate::campaign::Twist::Survive(s) => format!("SURVIVE {}", stats::clock(s)),
+        _ => "WIN".to_owned(),
+    };
+    let par = match stage.twist {
+        crate::campaign::Twist::Survive(_) => "STAY ALIVE".to_owned(),
+        _ => format!("WIN IN {}", stats::clock(stage.par)),
+    };
+    [win, par, stage.goal.label()]
+}
+
+const CAMP_TOP: f32 = 128.0;
+const CAMP_HEADER: f32 = 28.0;
+const CAMP_PITCH: f32 = 38.0;
+
+/// Stage `i`'s row on the campaign map (act headers sit above each act's first stage).
+fn campaign_row_rect(i: usize) -> Rect {
+    let act = crate::campaign::STAGES.get(i).map_or(crate::campaign::ACTS.len() - 1, |s| s.act);
+    Rect::new(CLASSIC_W / 2.0 - 270.0, CAMP_TOP + (act + 1) as f32 * CAMP_HEADER + i as f32 * CAMP_PITCH, 540.0, CAMP_PITCH - 4.0)
+}
+
+/// Which stage (if any) is under `screen_pos` on the campaign map.
+pub fn campaign_hit(screen_pos: Vec2) -> Option<MenuHit> {
+    let p = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(screen_pos);
+    (0..crate::campaign::STAGES.len()).find(|&i| campaign_row_rect(i).contains(p)).map(MenuHit::Item)
+}
+
+/// The campaign map: the acts and their stages (stars, twists, locks), the focused
+/// stage's card below.
+pub fn draw_campaign(selected: usize, hover: Option<MenuHit>, scene_on: bool, progress: &Progress) {
+    use crate::campaign::{ACTS, STAGES};
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    let focus = &STAGES[selected.min(STAGES.len() - 1)];
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::shadow(&focus.profile()), scene_on);
+    let cx = CLASSIC_W / 2.0;
+    ui::text_shadow_centered(&v, "CAMPAIGN", cx, 76.0, ui::TITLE, WHITE);
+    let total = format!("{} / {}", progress.total_stars(), STAGES.len() * 3);
+    let tw = ui::text_w(&v, &total, 18.0);
+    star(&v, cx - tw / 2.0 - 12.0, 101.0, 8.0, hex(ui::GOLD));
+    v.text(&total, cx - tw / 2.0 + 2.0, ui::baseline(101.0, 18.0), 18.0, hex(ui::GOLD));
+
+    for (a, act) in ACTS.iter().enumerate() {
+        let Some(first) = STAGES.iter().position(|s| s.act == a) else {
+            continue;
+        };
+        let r = campaign_row_rect(first);
+        let y = r.y - CAMP_HEADER + 14.0;
+        let open = progress.stage_open(first);
+        ui::caps(&v, act.title, r.x + 4.0, ui::baseline(y, 13.0), 13.0, if open { hex(ui::GOLD) } else { hex(ui::TEXT3) }, 2.0);
+        let sub = if open { act.subtitle.to_owned() } else { format!("Clear {} to open.", STAGES[first - 1].id) };
+        v.text_right(&sub, r.right() - 4.0, ui::baseline(y, 14.0), 14.0, hex(ui::TEXT3));
+    }
+
+    for (i, s) in STAGES.iter().enumerate() {
+        let r = campaign_row_rect(i);
+        let p = s.profile();
+        let accent = hex(p.color);
+        let active = i == selected;
+        let open = progress.stage_open(i);
+        let earned = progress.stage_stars(i);
+        ui::button_bg(&v, r, 8.0, ui::State::new(active, hover == Some(MenuHit::Item(i))), accent);
+        if !active {
+            ui::fill(&v, Rect::new(r.x + 5.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, with_alpha(accent, 0.7), with_alpha(accent, 0.4));
+        }
+        let face = r.h - 8.0;
+        let (fx, fy) = (r.x + 16.0, r.y + 4.0);
+        let tint = if !open { Color::new(0.25, 0.25, 0.28, 1.0) } else if active { WHITE } else { Color::new(0.7, 0.7, 0.75, 1.0) };
+        draw_portrait(&v, &p, fx, fy, face, tint);
+        if !open {
+            draw_lock(&v, fx + face / 2.0, fy + face / 2.0);
+        }
+        let x = fx + face + 12.0;
+        let cy = r.center().y;
+        ui::caps(&v, s.id, x, ui::baseline(cy, 13.0), 13.0, if open { accent } else { hex(ui::TEXT4) }, 1.0);
+        let title_x = x + 38.0;
+        let tc = if !open { hex(ui::TEXT4) } else if active { WHITE } else { hex(ui::INK) };
+        v.text(s.title, title_x, ui::baseline(cy - 6.0, 17.0), 17.0, tc);
+        v.text_mixed(p.name, title_x, ui::baseline(cy + 9.0, 11.0), 11.0, if open { hex(ui::TEXT2) } else { hex(ui::TEXT4) });
+        let stars_w = 3.0 * 16.0 + 8.0;
+        star_row(&v, r.right() - 14.0 - stars_w, cy, 8.0, earned);
+        if let (true, Some(chip)) = (open, s.twist.chip()) {
+            ui::pill_right(&v, r.right() - 26.0 - stars_w, cy, &chip, 10.0, hex(ui::ORANGE), ui::Pill::Soft);
+        }
+    }
+
+    // The focused stage: who, the twist, the three stars and which you have.
+    let last = campaign_row_rect(STAGES.len() - 1);
+    let card = Rect::new(last.x, last.bottom() + 12.0, last.w, 104.0);
+    let p = focus.profile();
+    let accent = hex(p.color);
+    ui::panel(&v, card, &ui::Panel::card().tint(accent, 0.06));
+    ui::accent_bar(&v, card, accent);
+    let open = progress.stage_open(selected);
+    let head = format!("{}   vs {}", focus.title, p.name);
+    v.text_mixed(&head, card.x + 20.0, card.y + 28.0, 19.0, WHITE);
+    ui::pill_right(&v, card.right() - 18.0, card.y + 22.0, p.rank, 10.0, accent, ui::Pill::Soft);
+    let about = if open { focus.twist.describe().unwrap_or_else(|| p.blurb.to_owned()) } else { format!("Clear {} first.", STAGES[selected - 1].id) };
+    v.text(&about, card.x + 20.0, card.y + 52.0, ui::fit(&v, &about, 15.0, card.w - 40.0), if open { hex(ui::TEXT2) } else { hex(ui::ORANGE) });
+    ui::rule(&v, card.x + 20.0, card.y + 64.0, card.w - 40.0, Color::new(1.0, 1.0, 1.0, 0.1));
+    // Each goal: a star (gold if earned) and its label. (Best stars are a count, so the
+    // first N read as earned.)
+    let earned = progress.stage_stars(selected);
+    let labels = star_labels(focus);
+    let col_w = (card.w - 40.0) / 3.0;
+    for (i, label) in labels.iter().enumerate() {
+        let x = card.x + 20.0 + i as f32 * col_w;
+        let cy = card.y + 84.0;
+        let got = (i as u8) < earned;
+        star(&v, x + 8.0, cy, 8.0, if got { hex(ui::GOLD) } else { hex(0x2a3044) });
+        ui::caps(&v, label, x + 22.0, ui::baseline(cy, 11.0), ui::fit(&v, label, 11.0, col_w - 30.0).min(11.0), if got { hex(ui::GOLD) } else { hex(ui::TEXT2) }, 1.0);
+    }
+    let go = if open { "or click to play" } else { "locked" };
+    ui::hints(&v, cx, 736.0, &[("Up/Down", "or mouse to choose"), ("Enter", go), ("Esc", "back")], 13.0);
+}
+
+/// Characters of a dialogue line shown after `t` seconds (it types itself out).
+pub fn story_typed(text: &str, t: f32) -> usize {
+    let n = text.chars().count();
+    if t > 1e6 { n } else { ((t * 55.0) as usize).min(n) }
+}
+
+/// A stage's dialogue: the speaker's portrait, a name plate and the line typing out.
+pub fn draw_story(stage: usize, outro: bool, line: usize, t: f32, scene_on: bool) {
+    use crate::campaign::{STAGES, Who};
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    let st = &STAGES[stage.min(STAGES.len() - 1)];
+    let lines = if outro { st.outro } else { st.intro };
+    let Some(l) = lines.get(line.min(lines.len().saturating_sub(1))) else {
+        return;
+    };
+    let find = |key: &str| crate::bot::SHADOWS.iter().find(|p| p.portrait == key).copied();
+    // The face on screen: whoever speaks, or the last shadow who did (or the stage's).
+    let shown = match l.who {
+        Who::Shadow(k) => find(k),
+        _ => lines[..=line.min(lines.len() - 1)].iter().rev().find_map(|l| if let Who::Shadow(k) = l.who { find(k) } else { None }),
+    }
+    .unwrap_or_else(|| st.profile());
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::shadow(&shown), scene_on);
+    let cx = CLASSIC_W / 2.0;
+    let accent = hex(shown.color);
+    ui::caps_centered(&v, &format!("STAGE {}", st.id), cx, 52.0, 13.0, hex(ui::TEXT3), 3.0);
+    ui::text_shadow_centered(&v, st.title, cx, 92.0, 38.0, WHITE);
+
+    // The portrait: lit when they speak, dim while you or the narrator do.
+    let speaking = matches!(l.who, Who::Shadow(_));
+    let size = 300.0;
+    let (px, py) = (cx - size / 2.0, 128.0);
+    ui::radial(&v, cx, py + size / 2.0, size * 0.8, size * 0.7, with_alpha(accent, if speaking { 0.22 } else { 0.08 }), with_alpha(accent, 0.0));
+    ui::shadow(&v, Rect::new(px, py, size, size), 10.0, 18.0, 6.0, 0.55);
+    let tint = if speaking { WHITE } else { Color::new(0.35, 0.36, 0.42, 1.0) };
+    draw_portrait(&v, &shown, px, py, size, tint);
+    ui::stroke(&v, Rect::new(px - 3.0, py - 3.0, size + 6.0, size + 6.0), 6.0, 2.0, with_alpha(mix_colors(accent, WHITE, 0.3), if speaking { 0.9 } else { 0.35 }));
+
+    // The box.
+    let bx = Rect::new(50.0, 460.0, CLASSIC_W - 100.0, 200.0);
+    let (name, plate) = match l.who {
+        Who::Shadow(_) => (Some(shown.name), accent),
+        Who::You => (Some("YOU"), hex(ui::CYAN)),
+        Who::Narrator => (None, hex(ui::TEXT2)),
+    };
+    ui::shadow(&v, bx, 14.0, 16.0, 6.0, 0.5);
+    ui::panel(&v, bx, &ui::Panel::card().radius(14.0).tint(plate, 0.07));
+    ui::stroke(&v, bx, 14.0, 1.5, with_alpha(plate, 0.45));
+    if let Some(name) = name {
+        let w = v.measure_mixed(name, 20.0) + 28.0;
+        let nr = Rect::new(bx.x + 24.0, bx.y - 18.0, w, 36.0);
+        ui::fill(&v, nr, 9.0, mix_colors(plate, WHITE, 0.15), plate);
+        v.text_mixed(name, nr.x + 14.0, ui::baseline(nr.center().y, 20.0), 20.0, hex(0x10131c));
+    }
+    let shown_chars = story_typed(l.text, t);
+    // Wrap the whole line (so words don't jump lines as they type), then cut it.
+    let size = 24.0;
+    let mut left = shown_chars;
+    let text_c = if matches!(l.who, Who::Narrator) { hex(ui::TEXT2) } else { WHITE };
+    for (i, row) in wrap(&v, l.text, size, bx.w - 60.0).iter().enumerate() {
+        let n = row.chars().count();
+        let part: String = row.chars().take(left).collect();
+        v.text(&part, bx.x + 30.0, bx.y + 54.0 + i as f32 * 34.0, size, text_c);
+        left = left.saturating_sub(n + 1);
+    }
+    // Where you are in the scene, and the key to go on once the line is out.
+    ui::caps(&v, &format!("{} / {}", line + 1, lines.len()), bx.x + 30.0, bx.bottom() - 18.0, 11.0, hex(ui::TEXT3), 2.0);
+    if shown_chars >= l.text.chars().count() {
+        let bob = if scene_on { (get_time() as f32 * 4.0).sin() * 2.0 } else { 0.0 };
+        ui::chevron(&v, bx.right() - 28.0, bx.bottom() - 22.0 + bob, 9.0, 1.0, plate);
+    }
+    let next = if line + 1 >= lines.len() { if outro { "continue" } else { "fight" } } else { "next" };
+    ui::hints(&v, cx, 722.0, &[("Enter", next), ("Esc", if outro { "skip" } else { "skip to the fight" })], 13.0);
+}
+
+/// Above the field in a campaign match: the stage, and a survive stage's clock.
+fn draw_stage_banner(v: &View, sv: &StageView, vs: &Versus) {
+    let st = &crate::campaign::STAGES[sv.stage.min(crate::campaign::STAGES.len() - 1)];
+    let cx = BOARD_X + BOARD_W / 2.0;
+    ui::caps_centered(v, &format!("STAGE {}  ·  {}", st.id, st.title), cx, 30.0, 12.0, hex(ui::TEXT2), 2.0);
+    if let (Some(left), false) = (vs.survive_left(), vs.over()) {
+        let label = format!("SURVIVE {}", stats::clock(left.ceil()));
+        ui::pill_centered(v, cx, 56.0, &label, 13.0, hex(ui::GOLD), if left <= 10.0 { ui::Pill::Solid } else { ui::Pill::Soft });
+    }
+}
+
+/// A campaign result's stars: one row per goal, the stars that came with this match lit.
+fn draw_stage_stars(v: &View, sv: &StageView, top: f32) {
+    let st = &crate::campaign::STAGES[sv.stage.min(crate::campaign::STAGES.len() - 1)];
+    let got = sv.stars.unwrap_or([false; 3]);
+    let (left, right) = (BOARD_X + 26.0, BOARD_X + BOARD_W - 26.0);
+    for (i, label) in star_labels(st).iter().enumerate() {
+        let cy = top + 12.0 + i as f32 * 24.0;
+        star(v, left + 9.0, cy, 9.0, if got[i] { hex(ui::GOLD) } else { hex(0x2a3044) });
+        ui::caps(v, label, left + 26.0, ui::baseline(cy, 13.0), 13.0, if got[i] { WHITE } else { hex(ui::TEXT3) }, 1.5);
+        if i == 0 && sv.first_clear {
+            ui::pill_right(v, right, cy, "STAGE CLEAR", 10.0, hex(ui::GREEN), ui::Pill::Solid);
+        } else if got[i] {
+            ui::caps_right(v, "DONE", right, ui::baseline(cy, 11.0), 11.0, hex(ui::GOLD), 1.5);
         }
     }
 }

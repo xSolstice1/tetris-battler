@@ -9,6 +9,7 @@ use crate::account::{self, Board, User};
 use crate::audio::{Audio, Mood, Track};
 use crate::battle::{Battle, BattleEvent};
 use crate::bot::SHADOWS;
+use crate::campaign::{self, STAGES, Twist};
 use crate::online::{Msg, PARTY_MAX, PROTOCOL, RoomKind, Snapshot};
 use crate::versus::{Versus, VsEvent};
 use crate::fx::{Effects, Fx};
@@ -58,6 +59,8 @@ impl Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     Play(Mode),
+    /// The campaign's stage map.
+    Campaign,
     Skins,
     /// The leaderboards (and the account card).
     Ranks,
@@ -67,12 +70,16 @@ enum Entry {
     Settings,
 }
 
-const MENU: [Entry; 6] = [Entry::Play(Mode::Classic), Entry::Play(Mode::Battler), Entry::Play(Mode::Shadow), Entry::Play(Mode::Online), Entry::Skins, Entry::Ranks];
+const MENU: [Entry; 7] = [Entry::Campaign, Entry::Play(Mode::Classic), Entry::Play(Mode::Battler), Entry::Play(Mode::Shadow), Entry::Play(Mode::Online), Entry::Skins, Entry::Ranks];
 
 impl Entry {
     fn menu_item(self) -> MenuItem {
         match self {
             Entry::Play(mode) => mode.menu_item(),
+            Entry::Campaign => MenuItem {
+                title: "CAMPAIGN",
+                blurb: "Climb the ladder of shadows, then face their nightmares. Three stars a stage.",
+            },
             Entry::Settings => MenuItem {
                 title: "SETTINGS",
                 blurb: "Handling, effects, audio and keys.",
@@ -135,6 +142,12 @@ struct Session {
     next_party: Option<(u64, Vec<(String, String)>)>,
     /// The pointer was set over a quiz option (put back once the question closes).
     quiz_cursor: bool,
+    /// Campaign: the stage (index into `campaign::STAGES`), whether hold is off, and once
+    /// booked, the stars this match earned and whether it was the stage's first clear.
+    stage: Option<usize>,
+    no_hold: bool,
+    stars: Option<[bool; 3]>,
+    first_clear: bool,
 }
 
 impl Session {
@@ -171,7 +184,58 @@ impl Session {
             names: Vec::new(),
             next_party: None,
             quiz_cursor: false,
+            stage: None,
+            no_hold: false,
+            stars: None,
+            first_clear: false,
         }
+    }
+
+    /// Campaign stage `i`: its shadow, with its twist.
+    fn new_stage(i: usize, opts: &Settings) -> Self {
+        let i = i.min(STAGES.len() - 1);
+        let stage = &STAGES[i];
+        let mut s = Session::new(Mode::Shadow, opts, stage.shadow_index());
+        s.stage = Some(i);
+        match stage.twist {
+            Twist::None => {}
+            Twist::NoHold => s.no_hold = true,
+            // One row at a time, so each has its own hole.
+            Twist::Garbage(n) => {
+                for _ in 0..n {
+                    s.game.raise_now(1);
+                }
+                s.game.take_events();
+            }
+            Twist::Survive(secs) => {
+                if let Some(vs) = &mut s.versus {
+                    vs.survive = Some(secs);
+                }
+            }
+        }
+        s
+    }
+
+    /// The same match again (a stage keeps its twist).
+    fn again(&self, opts: &Settings) -> Self {
+        match self.stage {
+            Some(i) => Session::new_stage(i, opts),
+            None => Session::new(self.mode, opts, self.shadow),
+        }
+    }
+
+    /// Campaign: how the match went, for its stars.
+    fn campaign_match(&self) -> Option<campaign::Match> {
+        let vs = self.versus.as_ref()?;
+        self.stage?;
+        Some(campaign::Match {
+            won: vs.player_won(),
+            time: vs.time,
+            stats: self.game.stats.clone(),
+            sent: vs.sent,
+            received: vs.received,
+            quiz_right: vs.quiz.as_ref().map_or(0, |q| q.right),
+        })
     }
 
     /// A party match in `room`: everyone in `roster` (us included), all from `seed`.
@@ -213,6 +277,10 @@ impl Session {
             names: Vec::new(),
             next_party: None,
             quiz_cursor: false,
+            stage: None,
+            no_hold: false,
+            stars: None,
+            first_clear: false,
         }
     }
 
@@ -358,9 +426,12 @@ impl Session {
                 } else {
                     None
                 },
-                hold: self.input.held(Bind::Hold),
+                hold: self.input.held(Bind::Hold) && !self.no_hold,
             };
             for action in self.input.poll(dt) {
+                if self.no_hold && action == crate::game::Action::Hold {
+                    continue;
+                }
                 self.game.apply(if inverted { crate::quiz::invert(action) } else { action });
             }
             self.game.stats.key_presses = self.input.presses();
@@ -427,6 +498,11 @@ enum Screen {
     /// Browsing skins: the focused column and row.
     Skins { col: usize, row: usize },
     Play(Box<Session>),
+    /// The campaign's stage map: the focused stage.
+    Campaign { selected: usize },
+    /// A stage's dialogue, before its match (`outro` false) or after its first clear: the
+    /// line showing and how long it has been up (it types itself out).
+    Story { stage: usize, outro: bool, line: usize, t: f32 },
     /// The settings screen: tab, focused row, focused key slot (controls), the action
     /// waiting for a key, and where Esc goes back to (a paused run, or the menu).
     Settings { tab: usize, row: usize, slot: usize, rebinding: Option<(Bind, usize)>, back: Option<Box<Session>> },
@@ -572,6 +648,11 @@ impl App {
         // (Online matches only earn XP; they keep no per-opponent record.)
         let run = s.run();
         s.reward = Some(self.progress.finish(&run, key));
+        if let (Some(i), Some(m)) = (s.stage, s.campaign_match()) {
+            let stars = campaign::stars(&STAGES[i], &m);
+            s.first_clear = self.progress.book_stars(i, campaign::count(stars));
+            s.stars = Some(stars);
+        }
         // Members' Classic and Battler runs go on the leaderboards (the server keeps bests).
         if self.user.as_ref().is_some_and(User::ranked) {
             let secs = s.game.stats.time;
@@ -620,7 +701,9 @@ impl App {
                 _ => None,
             },
             Screen::Select { selected } => Some(Track::shadow(SHADOWS[selected].tier)),
-            Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
+            Screen::Campaign { selected } => Some(Track::shadow(STAGES[selected].profile().tier)),
+            Screen::Story { stage, outro: false, .. } => Some(Track::shadow(STAGES[stage].profile().tier)),
+            Screen::Story { .. } | Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
         };
         if let Some(track) = next {
             self.audio.prefetch_music(track);
@@ -743,6 +826,8 @@ impl App {
                 None
             }
             Screen::Select { .. } => self.select_update(),
+            Screen::Campaign { .. } => self.campaign_update(),
+            Screen::Story { .. } => self.story_update(dt),
             Screen::Skins { .. } => self.skins_update(),
             Screen::Settings { .. } => self.settings_update(),
             Screen::Play(session) if session.room.is_some() => {
@@ -806,10 +891,29 @@ impl App {
             Screen::Online(_) => self.online_update(dt),
             Screen::Ranks { .. } => self.ranks_update(),
             Screen::Play(session) => {
-                let to_menu = Screen::Menu { selected: menu_index(Entry::Play(session.mode)) };
-                if session.over() {
+                let to_menu = match session.stage {
+                    Some(i) => Screen::Campaign { selected: i },
+                    None => Screen::Menu { selected: menu_index(Entry::Play(session.mode)) },
+                };
+                // A campaign match ends: won, Enter goes on (the stage's outro on its first
+                // clear, else the map at the next stage); lost, Enter tries again. R always
+                // replays it; Esc goes to the map.
+                if let (true, Some(i), Some(stars)) = (session.over(), session.stage, session.stars) {
+                    if stars[0] && is_key_pressed(KeyCode::Enter) {
+                        if session.first_clear {
+                            return Some(Screen::Story { stage: i, outro: true, line: 0, t: 0.0 });
+                        }
+                        return Some(Screen::Campaign { selected: (i + 1).min(STAGES.len() - 1) });
+                    }
                     if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::R) {
-                        return Some(Screen::Play(Box::new(Session::new(session.mode, &self.progress.settings, session.shadow))));
+                        return Some(Screen::Play(Box::new(session.again(&self.progress.settings))));
+                    }
+                    if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+                        return Some(to_menu);
+                    }
+                } else if session.over() {
+                    if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::R) {
+                        return Some(Screen::Play(Box::new(session.again(&self.progress.settings))));
                     }
                     if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
                         // From a 1v1, back to the shadow list.
@@ -842,6 +946,8 @@ impl App {
     fn open(&self, entry: Entry) -> Screen {
         match entry {
             Entry::Play(mode) => self.start(mode, 0),
+            // On the first stage not yet cleared.
+            Entry::Campaign => Screen::Campaign { selected: (0..STAGES.len()).find(|&i| self.progress.stage_stars(i) == 0).unwrap_or(STAGES.len() - 1) },
             Entry::Settings => settings_screen(None),
             Entry::Ranks => {
                 for mode in account::Mode::ALL {
@@ -1003,6 +1109,73 @@ impl App {
             return Some(Screen::Menu { selected: menu_index(Entry::Play(Mode::Shadow)) });
         }
         None
+    }
+
+    /// The campaign map: keys or mouse to choose a stage, Enter / click to play it (its
+    /// intro first), Esc back. Locked stages can't be picked.
+    fn campaign_update(&mut self) -> Option<Screen> {
+        let Screen::Campaign { selected } = &mut self.screen else {
+            return None;
+        };
+        let count = STAGES.len();
+        let mouse = Vec2::from(mouse_position());
+        let moved = mouse != self.last_mouse;
+        self.last_mouse = mouse;
+        self.hover = render::campaign_hit(mouse);
+        set_mouse_cursor(if self.hover.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+        if let (true, Some(MenuHit::Item(i))) = (moved, self.hover) {
+            *selected = i;
+        }
+        let clicked = is_mouse_button_pressed(MouseButton::Left) && self.hover.is_some();
+        if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) {
+            *selected = (*selected + 1) % count;
+        }
+        if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::W) {
+            *selected = (*selected + count - 1) % count;
+        }
+        let i = *selected;
+        if self.progress.stage_open(i) && (clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::Story { stage: i, outro: false, line: 0, t: 0.0 });
+        }
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::Menu { selected: menu_index(Entry::Campaign) });
+        }
+        None
+    }
+
+    /// A stage's dialogue: Enter / Space / click shows the whole line, then the next one;
+    /// Esc skips the rest. An intro then starts the match; an outro goes to the map at
+    /// the next stage.
+    fn story_update(&mut self, dt: f32) -> Option<Screen> {
+        let Screen::Story { stage, outro, line, t } = &mut self.screen else {
+            return None;
+        };
+        *t += dt;
+        let st = &STAGES[*stage];
+        let lines = if *outro { st.outro } else { st.intro };
+        let advance = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) || is_mouse_button_pressed(MouseButton::Left);
+        let skip = is_key_pressed(KeyCode::Escape);
+        let mut done = skip || *line >= lines.len();
+        if advance && !done {
+            let shown = render::story_typed(lines[*line].text, *t);
+            if shown < lines[*line].text.chars().count() {
+                *t = f32::MAX / 4.0;
+            } else {
+                *line += 1;
+                *t = 0.0;
+                done = *line >= lines.len();
+            }
+        }
+        if !done {
+            return None;
+        }
+        Some(if *outro {
+            Screen::Campaign { selected: (*stage + 1).min(STAGES.len() - 1) }
+        } else {
+            Screen::Play(Box::new(Session::new_stage(*stage, &self.progress.settings)))
+        })
     }
 
     /// The online lobby: create a room (a code to share) or type a friend's code, then wait
@@ -1297,6 +1470,8 @@ impl App {
                 render::draw_menu(&items, *selected, self.hover, sound_on, self.progress.settings.scene, &self.progress, self.account_chip().as_deref());
                 render::warm_portraits();
             }
+            Screen::Campaign { selected } => render::draw_campaign(*selected, self.hover, self.progress.settings.scene, &self.progress),
+            Screen::Story { stage, outro, line, t } => render::draw_story(*stage, *outro, *line, *t, self.progress.settings.scene),
             Screen::Select { selected } => render::draw_select(&SHADOWS, *selected, self.hover, self.progress.settings.scene, &self.progress),
             Screen::Online(lobby) => render::draw_online(lobby, &self.player_name, &self.progress, crate::net::is_host()),
             Screen::Ranks { tab } => render::draw_ranks(*tab, &self.boards, self.user.as_ref(), account::status(), self.last_score.as_ref(), self.ranks_hover),
@@ -1304,7 +1479,7 @@ impl App {
                 render::draw_settings(&self.progress.settings, self.extra(), *tab, *row, *slot, *rebinding, self.settings_hover, back.is_some())
             }
             Screen::Skins { col, row } => render::draw_skins(&self.progress, *col, *row, self.skins_hover),
-            Screen::Play(s) => render::draw(&s.game, s.paused, &s.fx, &s.scene, sound_on, self.audio.music_on(), &self.progress.settings, s.battle.as_ref(), s.versus.as_ref(), s.reward.as_ref()),
+            Screen::Play(s) => render::draw(&s.game, s.paused, &s.fx, &s.scene, sound_on, self.audio.music_on(), &self.progress.settings, s.battle.as_ref(), s.versus.as_ref(), s.reward.as_ref(), s.stage.map(|i| render::StageView { stage: i, no_hold: s.no_hold, stars: s.stars, first_clear: s.first_clear })),
         }
     }
 }

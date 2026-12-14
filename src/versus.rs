@@ -68,6 +68,8 @@ pub struct Versus {
     pub party: Option<Party>,
     /// A quiz shadow's questions (and Nightmare's glitches).
     pub quiz: Option<Quiz>,
+    /// Campaign: lasting this many seconds wins the match.
+    pub survive: Option<f32>,
 }
 
 /// The stand-in profile for an online opponent (colour, labels; no bot, no portrait).
@@ -128,6 +130,7 @@ impl Versus {
             outbox: Vec::new(),
             party: None,
             quiz: profile.quiz.map(|rules| Quiz::new(rules, seed)),
+            survive: None,
         }
     }
 
@@ -369,10 +372,15 @@ impl Versus {
         if player.game_over {
             self.phase = Phase::Over { player_won: false };
             self.events.push(VsEvent::Lost);
-        } else if self.shadow.game_over {
+        } else if self.shadow.game_over || self.survive.is_some_and(|s| self.time >= s) {
             self.phase = Phase::Over { player_won: true };
             self.events.push(VsEvent::Won);
         }
+    }
+
+    /// Survive stages: seconds still to last (None in a normal match).
+    pub fn survive_left(&self) -> Option<f32> {
+        self.survive.map(|s| (s - self.time).max(0.0))
     }
 }
 
@@ -401,6 +409,18 @@ mod tests {
             vs.update(dt, player);
             t += dt;
         }
+    }
+
+    #[test]
+    fn lasting_a_survive_match_wins_it() {
+        let (mut player, mut vs) = start(SHADOWS[0]);
+        vs.survive = Some(5.0);
+        run(&mut vs, &mut player, COUNTDOWN + 4.5);
+        assert!(vs.fighting());
+        assert!(vs.survive_left().unwrap() > 0.0);
+        run(&mut vs, &mut player, 1.0);
+        assert!(vs.player_won());
+        assert_eq!(vs.survive_left(), Some(0.0));
     }
 
     #[test]
