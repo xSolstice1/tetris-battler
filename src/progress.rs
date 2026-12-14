@@ -92,6 +92,8 @@ pub struct Progress {
     pub skin: Skin,
     /// Handling, effects, audio and keys (the settings screen).
     pub settings: crate::settings::Settings,
+    /// Campaign stars per stage id (0-3; a stage with none isn't cleared).
+    pub campaign: BTreeMap<String, u8>,
 }
 
 /// XP a run is worth, before any first-win bonus.
@@ -149,6 +151,33 @@ impl Progress {
         p.unlock.is_none_or(|key| self.record(key).wins > 0)
     }
 
+    /// Stars earned on campaign stage `i` (0 if never cleared).
+    pub fn stage_stars(&self, i: usize) -> u8 {
+        crate::campaign::STAGES.get(i).and_then(|s| self.campaign.get(s.id)).copied().unwrap_or(0)
+    }
+
+    /// A campaign stage can be played: it's the first, or the one before it is cleared.
+    pub fn stage_open(&self, i: usize) -> bool {
+        i == 0 || self.stage_stars(i - 1) > 0
+    }
+
+    /// Books stars on campaign stage `i`, keeping the best. Returns whether it was the
+    /// stage's first clear.
+    pub fn book_stars(&mut self, i: usize, stars: u8) -> bool {
+        let Some(stage) = crate::campaign::STAGES.get(i) else {
+            return false;
+        };
+        let best = self.campaign.entry(stage.id.to_owned()).or_insert(0);
+        let first = *best == 0 && stars > 0;
+        *best = (*best).max(stars.min(3));
+        first
+    }
+
+    /// Total campaign stars.
+    pub fn total_stars(&self) -> u32 {
+        (0..crate::campaign::STAGES.len()).map(|i| self.stage_stars(i) as u32).sum()
+    }
+
     fn unlocked_items(&self) -> Vec<Item> {
         Item::all().filter(|&i| self.unlocked(i)).collect()
     }
@@ -171,6 +200,11 @@ impl Progress {
                 }
             }
         }
+        let mut campaign = self.campaign.clone();
+        for (id, &stars) in &other.campaign {
+            let mine = campaign.entry(id.clone()).or_insert(0);
+            *mine = (*mine).max(stars);
+        }
         let mut merged = Progress {
             xp: self.xp.max(other.xp),
             classic_best: self.classic_best.max(other.classic_best),
@@ -178,6 +212,7 @@ impl Progress {
             records,
             skin: lead.skin,
             settings: lead.settings.clone(),
+            campaign,
         };
         merged.sanitize();
         merged

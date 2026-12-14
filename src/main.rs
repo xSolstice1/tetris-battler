@@ -6,6 +6,7 @@ mod battle;
 mod board;
 mod danger;
 mod bot;
+mod campaign;
 #[cfg(debug_assertions)]
 mod debug;
 mod fx;

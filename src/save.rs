@@ -9,6 +9,7 @@
 //! theme=inferno
 //! palette=contrast
 //! shadow.deon=3,1,83.20,41.5,1.32      (wins, losses, best win secs, best APM, best PPS; "-" = none)
+//! stage.1-3=2                           (campaign stars on a stage)
 //! ```
 //!
 //! Unknown keys and bad values are skipped, so a damaged or newer save still loads what
@@ -43,6 +44,9 @@ pub fn to_text(p: &Progress) -> String {
             opt(r.best_apm, 1),
             opt(r.best_pps, 2)
         );
+    }
+    for (id, stars) in &p.campaign {
+        out += &format!("stage.{id}={stars}\n");
     }
     out
 }
@@ -80,6 +84,12 @@ pub fn from_text(text: &str) -> Progress {
             "palette" => {
                 if let Some(c) = Palette::ALL.into_iter().find(|c| c.id() == value) {
                     p.skin.palette = c;
+                }
+            }
+            _ if key.starts_with("stage.") => {
+                let id = &key["stage.".len()..];
+                if let (false, Ok(stars)) = (id.is_empty(), value.parse::<u8>()) {
+                    p.campaign.insert(id.to_owned(), stars.min(3));
                 }
             }
             _ => {
@@ -187,6 +197,8 @@ mod tests {
         p.skin.style = BlockStyle::Deon;
         p.skin.theme = BoardTheme::Sakura;
         p.skin.palette = Palette::Contrast;
+        p.book_stars(0, 3);
+        p.book_stars(1, 1);
         p
     }
 
@@ -205,6 +217,8 @@ mod tests {
         assert_eq!((a.wins, a.losses), (b.wins, b.losses));
         assert!((a.best_time.unwrap() - 83.25).abs() < 0.01);
         assert!((a.best_pps.unwrap() - 1.32).abs() < 0.01);
+        assert_eq!(back.campaign, p.campaign);
+        assert_eq!((back.stage_stars(0), back.stage_stars(1), back.stage_stars(2)), (3, 1, 0));
     }
 
     #[test]
