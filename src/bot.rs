@@ -39,6 +39,12 @@ pub struct Profile {
     pub spins: bool,
     /// When the stack is low, searches the coming pieces for a perfect clear and plays it.
     pub pc_search: bool,
+    /// Misjudging: random noise on every placement's score, as a share of `NOISE_SCALE`
+    /// (0: always sees the field right; 1: now and then likes a spot that leaves a hole).
+    pub noise: f32,
+    /// Fumbling: chance per piece of wasted keys on the way (an overshoot slid back, a
+    /// start the wrong way, a rotation undone). The piece still lands where it meant to.
+    pub fumble: f32,
     /// UI accent colour (0xRRGGBB).
     pub color: u32,
     /// Portrait art key (assets/portraits/<key>.png).
@@ -66,6 +72,8 @@ pub const DUMMY: Profile = Profile {
     lookahead: false,
     spins: false,
     pc_search: false,
+    noise: 0.0,
+    fumble: 0.0,
     color: 0xc9a46a,
     portrait: "dummy",
     tier: 0,
@@ -94,6 +102,8 @@ pub const SHADOWS: [Profile; 10] = [
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 1.0,
+        fumble: 0.5,
         color: 0xb08d6a,
         portrait: "jianjie",
         tier: 0,
@@ -107,13 +117,15 @@ pub const SHADOWS: [Profile; 10] = [
         // About 0.75x Luoyi.
         ppm: (45.0, 52.0),
         key_gap: 0.1,
-        sloppy: 0.08,
-        misdrop: 0.0,
+        sloppy: 0.2,
+        misdrop: 0.01,
         stacks_for_quads: true,
         holds: true,
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 0.45,
+        fumble: 0.35,
         color: 0xf4e3a1,
         portrait: "luoyi_angel",
         tier: 1,
@@ -126,13 +138,15 @@ pub const SHADOWS: [Profile; 10] = [
         rank: "NOVICE+",
         ppm: (52.0, 60.0),
         key_gap: 0.09,
-        sloppy: 0.08,
-        misdrop: 0.0,
+        sloppy: 0.18,
+        misdrop: 0.008,
         stacks_for_quads: true,
         holds: true,
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 0.4,
+        fumble: 0.3,
         color: 0x6fdc8c,
         portrait: "zhuang_hao",
         tier: 2,
@@ -145,13 +159,15 @@ pub const SHADOWS: [Profile; 10] = [
         rank: "BEGINNER",
         ppm: (60.0, 70.0),
         key_gap: 0.08,
-        sloppy: 0.08,
-        misdrop: 0.002,
+        sloppy: 0.12,
+        misdrop: 0.004,
         stacks_for_quads: true,
         holds: true,
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 0.35,
+        fumble: 0.25,
         color: 0x7fd8ff,
         portrait: "luoyi",
         tier: 3,
@@ -164,13 +180,15 @@ pub const SHADOWS: [Profile; 10] = [
         rank: "INTERMEDIATE",
         ppm: (70.0, 78.0),
         key_gap: 0.07,
-        sloppy: 0.08,
-        misdrop: 0.0,
+        sloppy: 0.1,
+        misdrop: 0.003,
         stacks_for_quads: true,
         holds: true,
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 0.22,
+        fumble: 0.15,
         color: 0xff6a3c,
         portrait: "luoyi_extreme",
         tier: 4,
@@ -184,13 +202,15 @@ pub const SHADOWS: [Profile; 10] = [
         // 1.6-1.7 PPS.
         ppm: (97.0, 104.0),
         key_gap: 0.05,
-        sloppy: 0.0,
-        misdrop: 0.0,
+        sloppy: 0.03,
+        misdrop: 0.003,
         stacks_for_quads: true,
         holds: true,
         lookahead: true,
         spins: false,
         pc_search: false,
+        noise: 0.12,
+        fumble: 0.06,
         color: 0x5cdb5c,
         portrait: "deon",
         tier: 5,
@@ -204,13 +224,15 @@ pub const SHADOWS: [Profile; 10] = [
         // Averages 110-120 PPM.
         ppm: (111.0, 122.0),
         key_gap: 0.035,
-        sloppy: 0.0,
+        sloppy: 0.01,
         misdrop: 0.0,
         stacks_for_quads: true,
         holds: true,
         lookahead: true,
         spins: true,
         pc_search: false,
+        noise: 0.05,
+        fumble: 0.03,
         color: 0xc061ff,
         portrait: "deon_extreme",
         tier: 6,
@@ -231,6 +253,8 @@ pub const SHADOWS: [Profile; 10] = [
         lookahead: true,
         spins: true,
         pc_search: true,
+        noise: 0.0,
+        fumble: 0.0,
         color: 0xff3b1f,
         portrait: "deon_nightmare",
         tier: 7,
@@ -252,6 +276,8 @@ pub const SHADOWS: [Profile; 10] = [
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 0.35,
+        fumble: 0.3,
         color: 0x39ff6a,
         portrait: "terrynator",
         tier: 3,
@@ -272,6 +298,8 @@ pub const SHADOWS: [Profile; 10] = [
         lookahead: false,
         spins: false,
         pc_search: false,
+        noise: 0.2,
+        fumble: 0.2,
         color: 0xb4ff2e,
         portrait: "terrynator_nightmare",
         tier: 6,
@@ -299,6 +327,12 @@ const SPAWN_ZONE_ROWS: usize = 3;
 
 /// A sloppy pick stays within this much of the best placement's score.
 const SLOPPY_MARGIN: f32 = 3.0;
+/// A misdrop stays within this much of the best placement's score (about two holes).
+const MISDROP_MARGIN: f32 = 24.0;
+/// Score noise at `noise` 1.0, either way.
+const NOISE_SCALE: f32 = 12.0;
+/// At `noise` 1.0 a misjudged pick stays within this much of the best (under a hole's worth).
+const NOISE_MARGIN: f32 = 10.0;
 /// The column kept open for quads.
 const WELL: usize = WIDTH - 1;
 
@@ -361,7 +395,7 @@ impl Bot {
             // wait so its hard drop lands on the piece's time: the pace is the pace.
             self.seen_pieces = game.stats.pieces;
             let total = self.piece_time();
-            self.plan = self.choose(game);
+            self.plan = self.decide(game);
             // Soft drop is held, so its rows come in one go and cost no key time.
             let keys = self.plan.iter().filter(|&&a| a != Action::SoftDrop).count().max(1) as f32;
             self.plan.reverse();
@@ -375,7 +409,7 @@ impl Bot {
             self.fresh = true;
             // Only if gravity moved the piece: otherwise the plan still holds.
             if self.planned_at != Some(game.active) {
-                self.plan = self.choose(game);
+                self.plan = self.decide(game);
                 self.plan.reverse();
             }
         }
@@ -392,6 +426,18 @@ impl Bot {
                 break;
             }
         }
+    }
+
+    /// The keys for the current piece: the placement chosen, maybe fumbled on the way.
+    fn decide(&mut self, game: &Game) -> Vec<Action> {
+        let plan = self.choose(game);
+        if self.profile.fumble > 0.0 && self.rand01() < self.profile.fumble {
+            let variant = self.rng.below(3);
+            if let Some(fumbled) = fumble(&game.board, game.active, &plan, variant) {
+                return fumbled;
+            }
+        }
+        plan
     }
 
     /// Picks the keys for the current piece.
@@ -412,10 +458,34 @@ impl Bot {
             return vec![Action::HardDrop];
         }
         options.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Misjudging: a weaker shadow sees each nearly-as-good spot a little better or worse
+        // than it is and takes whichever looks best, so its stack is untidier (bumpier,
+        // higher) without real damage: only spots within `NOISE_MARGIN * noise` of the best
+        // are in play (holes are left to misdrops). Like a person it's careless on a low
+        // stack and concentrates as it climbs; in danger it misjudges nothing.
+        let calm = (1.0 - threat as f32 / THREAT as f32).clamp(0.0, 1.0);
+        let noise = if in_danger { 0.0 } else { self.profile.noise * (0.3 + 0.7 * calm) };
+        if noise > 0.0 {
+            let best = options[0].score;
+            let mut pick = (0, f32::MIN);
+            for i in 0..options.len().min(12) {
+                if options[i].score < best - NOISE_MARGIN * noise {
+                    break;
+                }
+                let seen = options[i].score + NOISE_SCALE * noise * (self.rand01() + self.rand01() - 1.0);
+                if seen > pick.1 {
+                    pick = (i, seen);
+                }
+            }
+            options.swap(0, pick.0);
+        }
         let roll = if in_danger { 1.0 } else { self.rand01() };
         let pick = if roll < self.profile.misdrop {
-            let n = options.len().min(12);
-            2.min(n - 1) + self.rng.below((n - 2.min(n - 1)).max(1))
+            // A real mistake, but one a player could make and recover from: a clearly worse
+            // spot, never a ruinous one.
+            let best = options[0].score;
+            let n = options.iter().take(12).filter(|o| o.score >= best - MISDROP_MARGIN).count();
+            if n > 2 { 2 + self.rng.below(n - 2) } else { n.saturating_sub(1) }
         } else if roll < self.profile.misdrop + self.profile.sloppy {
             // Near enough: any of the top few that is almost as good as the best.
             let best = options[0].score;
@@ -426,6 +496,68 @@ impl Bot {
         };
         options.swap_remove(pick.min(options.len() - 1)).actions
     }
+}
+
+/// Where `keys` take the piece from `start` (hard drop included). None for a plan this
+/// can't follow (hold or soft drop: those depend on more than the board).
+fn follow(board: &Board, start: Active, keys: &[Action]) -> Option<Active> {
+    let mut a = start;
+    for &k in keys {
+        match k {
+            Action::MoveLeft | Action::MoveRight => {
+                let dx = if k == Action::MoveLeft { -1 } else { 1 };
+                if board.fits(a.kind, a.rot, a.x + dx, a.y) {
+                    a.x += dx;
+                }
+            }
+            Action::RotateCw | Action::RotateCcw => {
+                if let Some(r) = rotate(board, a, k == Action::RotateCw) {
+                    a = r;
+                }
+            }
+            Action::HardDrop => return Some(Active { y: drop_y(board, a), ..a }),
+            Action::Hold | Action::SoftDrop => return None,
+        }
+    }
+    Some(a)
+}
+
+fn opposite(a: Action) -> Action {
+    match a {
+        Action::MoveLeft => Action::MoveRight,
+        Action::MoveRight => Action::MoveLeft,
+        Action::RotateCw => Action::RotateCcw,
+        Action::RotateCcw => Action::RotateCw,
+        other => other,
+    }
+}
+
+/// `plan` with a human slip in the keys: `variant` 0 overshoots the last slide and comes
+/// back, 1 starts the wrong way, 2 turns and turns back first. Only if the piece still
+/// lands exactly where the plan put it (walls and kicks can't push it elsewhere).
+fn fumble(board: &Board, start: Active, plan: &[Action], variant: usize) -> Option<Vec<Action>> {
+    let target = follow(board, start, plan)?;
+    let is_move = |a: &Action| matches!(a, Action::MoveLeft | Action::MoveRight);
+    let is_turn = |a: &Action| matches!(a, Action::RotateCw | Action::RotateCcw);
+    let mut keys = plan.to_vec();
+    match variant {
+        0 => {
+            let i = keys.iter().rposition(is_move)?;
+            let m = keys[i];
+            keys.splice(i + 1..i + 1, [m, opposite(m)]);
+        }
+        1 => {
+            let i = keys.iter().position(is_move)?;
+            let m = keys[i];
+            keys.splice(i..i, [opposite(m), m]);
+        }
+        _ => {
+            // A turn the wrong way and back, before the plan's own keys.
+            let turn = keys.iter().copied().find(|a| is_turn(a)).map_or(Action::RotateCw, opposite);
+            keys.splice(0..0, [turn, opposite(turn)]);
+        }
+    }
+    (follow(board, start, &keys)? == target).then_some(keys)
 }
 
 /// Rotates like `Game` does (SRS kicks). None if no kick fits.
@@ -1157,6 +1289,64 @@ mod tests {
         assert!(pcs >= 4, "only {pcs} perfect clears in 8 minutes");
     }
 
+    #[test]
+    fn a_fumble_wastes_keys_but_lands_in_the_same_spot() {
+        let g = Game::new(3);
+        let start = g.active;
+        for plan in [
+            vec![Action::MoveLeft, Action::MoveLeft, Action::HardDrop],
+            vec![Action::RotateCw, Action::MoveRight, Action::MoveRight, Action::MoveRight, Action::HardDrop],
+            vec![Action::HardDrop],
+        ] {
+            let target = follow(&g.board, start, &plan).unwrap();
+            for variant in 0..3 {
+                if let Some(f) = fumble(&g.board, start, &plan, variant) {
+                    assert!(f.len() > plan.len(), "variant {variant} adds keys");
+                    assert_eq!(follow(&g.board, start, &f), Some(target), "variant {variant} lands the same");
+                }
+            }
+        }
+        // Against the wall an overshoot can't happen, so it isn't used.
+        let wall: Vec<Action> = std::iter::repeat_n(Action::MoveLeft, 6).chain([Action::HardDrop]).collect();
+        assert!(fumble(&g.board, start, &wall, 0).is_none());
+    }
+
+    /// The easier the shadow, the more it slips: over the same pieces, weaker shadows leave
+    /// more holes and waste more keys than stronger ones.
+    #[test]
+    fn mistakes_scale_with_toughness() {
+        const SEEDS: u64 = 8;
+        let stats = |p: Profile| {
+            let (mut holes, mut keys, mut pieces) = (0usize, 0u32, 0u32);
+            for seed in 1..=SEEDS {
+                let mut g = Game::new(seed);
+                let mut bot = Bot::new(p, seed * 31);
+                let mut presses = 0;
+                for _ in 0..60 {
+                    let plan = bot.decide(&g);
+                    presses += plan.iter().filter(|&&a| a != Action::SoftDrop).count() as u32;
+                    for a in plan {
+                        g.apply(a);
+                    }
+                    if g.game_over {
+                        break;
+                    }
+                }
+                let h = heights(&g.board);
+                holes += (0..WIDTH).map(|x| (TOTAL_ROWS - h[x] as usize..TOTAL_ROWS).filter(|&y| g.board.get(x, y).is_none()).count()).sum::<usize>();
+                keys += presses;
+                pieces += g.stats.pieces;
+            }
+            (holes as f32 / SEEDS as f32, keys as f32 / pieces.max(1) as f32)
+        };
+        // (Deon Nightmare's T-spin slots read as holes here, so the flawless end is Deon.)
+        let angel = stats(SHADOWS[1]);
+        let deon = stats(SHADOWS[5]);
+        let nightmare = stats(SHADOWS[7]);
+        assert!(angel.0 > deon.0, "holes: angel {angel:?} deon {deon:?}");
+        assert!(angel.1 > deon.1 && deon.1 > nightmare.1, "keys per piece: angel {angel:?} deon {deon:?} nightmare {nightmare:?}");
+    }
+
     /// Terrynator plays at 0.6-0.7 PPS; his Nightmare at about 0.8.
     #[test]
     fn terrynators_keep_their_pace() {
@@ -1446,6 +1636,37 @@ mod pressure {
                 }
             }
             println!("{:18} vs {:.0} APM: died {}/12: {}", p.name, 0.8 * solo_apm, deaths.len(), deaths.join(", "));
+        }
+    }
+}
+
+/// Tuning aid: how often a shadow tops out alone at some slip / misdrop / noise settings.
+/// `IDX=<shadow> cargo test --release sweep -- --ignored --nocapture`
+#[cfg(test)]
+mod sweep {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn sweep() {
+        let solo = |p: Profile, seed: u64| {
+            let mut g = Game::new(seed);
+            g.set_level(1);
+            let mut bot = Bot::new(p, seed.wrapping_mul(977));
+            let dt = 1.0 / 60.0;
+            let mut t = 0.0;
+            while t < 180.0 && !g.game_over {
+                bot.update(dt, &mut g);
+                g.tick(dt);
+                g.take_events();
+                t += dt;
+            }
+            g.game_over
+        };
+        let base = SHADOWS[std::env::var("IDX").ok().and_then(|v| v.parse().ok()).unwrap_or(3)];
+        for (sl, mi, no) in [(0.08, 0.002, 0.0), (0.15, 0.008, 0.0), (0.08, 0.002, 0.35), (0.15, 0.008, 0.35), (0.2, 0.01, 0.45), (0.1, 0.004, 0.45), (0.1, 0.004, 0.7)] {
+            let p = Profile { sloppy: sl, misdrop: mi, noise: no, ..base };
+            let dead = (1..=20).filter(|&s| solo(p, s)).count();
+            println!("{} sloppy {sl} misdrop {mi} noise {no}: {dead}/20 topped out", base.name);
         }
     }
 }

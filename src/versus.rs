@@ -94,6 +94,8 @@ pub const REMOTE: Profile = Profile {
     lookahead: false,
     spins: false,
     pc_search: false,
+    noise: 0.0,
+    fumble: 0.0,
     color: 0x7fd8ff,
     portrait: "",
     tier: 5,
@@ -289,8 +291,8 @@ impl Versus {
         if self.fighting() { self.quiz.as_ref().and_then(Quiz::warning) } else { None }
     }
 
-    /// The player picked option `i` of the question up. Wrong: a garbage line is queued, as
-    /// if sent (the question stays; a clear can still cancel it). Right first time: one queued line is forgiven.
+    /// The player picked option `i` of the question up. Wrong: a garbage line rises at once
+    /// (the question stays; the player digs it out like any garbage row). Right first time: one queued line is forgiven.
     pub fn answer(&mut self, i: usize, player: &mut Game) {
         if !self.fighting() {
             return;
@@ -298,9 +300,9 @@ impl Versus {
         let Some(quiz) = &mut self.quiz else {
             return;
         };
-        // Penalty lines are garbage like any other: queued, and a clear can cancel them.
+        // A penalty line rises at once, like a garbage row: the player clears it by digging.
         let lines = quiz.answer(i);
-        player.receive_garbage(lines);
+        player.raise_now(lines);
         let events = quiz.take_events();
         if events.contains(&QuizEvent::Closed(Outcome::Correct)) {
             player.forgive_garbage(1);
@@ -372,7 +374,7 @@ impl Versus {
 
         if let Some(quiz) = &mut self.quiz {
             let lines = quiz.update(dt, player.grounded());
-            player.receive_garbage(lines);
+            player.raise_now(lines);
             self.events.extend(quiz.take_events().into_iter().map(VsEvent::Quiz));
         }
 
@@ -603,8 +605,8 @@ mod quiz_tests {
     }
 
     /// A frame that also counts garbage rising on the player's field.
-    /// A frame, counting the garbage queued against the player during the update.
-    fn frame_counting(vs: &mut Versus, player: &mut Game, dt: f32, queued: &mut u32) {
+    /// A frame, counting the garbage that rose on the player's field during the update.
+    fn frame_counting(vs: &mut Versus, player: &mut Game, dt: f32, rose: &mut u32) {
         if vs.fighting() {
             player.tick(dt);
         }
@@ -613,8 +615,8 @@ mod quiz_tests {
         }
         vs.update(dt, player);
         for e in player.take_events() {
-            if let Event::GarbageIncoming { lines } = e {
-                *queued += lines;
+            if let Event::GarbageRose { lines } = e {
+                *rose += lines;
             }
             vs.on_player_event(&e);
         }
@@ -658,11 +660,11 @@ mod quiz_tests {
         let (pending, rows) = (player.pending_garbage(), garbage_rows(&player));
         vs.answer((answer + 1) % 4, &mut player);
         assert!(vs.field_frozen(), "a wrong answer keeps the question up");
-        assert_eq!(garbage_rows(&player), rows, "nothing rises at once");
-        assert_eq!(player.pending_garbage(), pending + 1, "the line is queued, so a clear can cancel it");
+        assert_eq!(garbage_rows(&player), rows + 1, "the line rises at once");
+        assert_eq!(player.pending_garbage(), pending, "not queued: it shows straight away");
         vs.answer(answer, &mut player);
         assert!(!vs.field_frozen(), "right: play resumes");
-        assert_eq!(player.pending_garbage(), pending + 1, "no forgiveness after a slip");
+        assert_eq!(player.pending_garbage(), pending, "no forgiveness after a slip");
         assert_eq!(vs.take_events(), vec![VsEvent::Quiz(QuizEvent::Wrong), VsEvent::Quiz(QuizEvent::Closed(Outcome::Recovered))]);
     }
 
@@ -682,20 +684,20 @@ mod quiz_tests {
         let mut player = Game::new(14);
         let mut vs = Versus::new(terry(false), 14, &mut player);
         until_asked(&mut vs, &mut player);
-        let mut queued = 0;
+        let mut rose = 0;
         for _ in 0..(60.0 * 10.2) as u32 {
             let open = vs.field_frozen();
             let mut now = 0;
             frame_counting(&mut vs, &mut player, 1.0 / 60.0, &mut now);
             if open && !vs.field_frozen() {
-                queued = now;
+                rose = now;
                 break;
             }
         }
         assert!(!vs.field_frozen());
         assert_eq!(vs.quiz.as_ref().unwrap().last.map(|l| l.0), Some(Outcome::Timeout));
         assert_eq!(vs.quiz.as_ref().unwrap().penalties, 1);
-        assert!(queued >= 1, "the timeout's line is queued, not raised");
+        assert!(rose >= 1, "the timeout's line rises at once");
     }
 
     #[test]

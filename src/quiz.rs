@@ -1,8 +1,8 @@
 //! Terrynator's quiz and Nightmare glitches. Every so often a question covers the player's
 //! field and their keys lock until they answer (the piece still falls): a generated sum or a
-//! trivia question, multiple choice, against a timer. A wrong answer costs a garbage line
-//! (queued like any sent garbage, so a clear can cancel it) and the question stays up (the
-//! wrong option is struck out); running out of time costs a line and closes it. The match goes on meanwhile: the shadow keeps playing, the clock keeps running.
+//! trivia question, multiple choice, against a timer. A wrong answer raises a garbage line
+//! at once (dug out like any garbage row) and the question stays up (the wrong option is
+//! struck out); running out of time costs a line and closes it. The match goes on meanwhile: the shadow keeps playing, the clock keeps running.
 //!
 //! Nightmare adds glitches between questions: the field turns upside down, or left / right
 //! (and the rotations) swap, each announced a moment before it hits.
