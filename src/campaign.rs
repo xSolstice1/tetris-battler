@@ -66,6 +66,16 @@ impl Twist {
         }
     }
 
+    /// The debuff as a match shows it, above the field the whole time (a survive stage
+    /// shows its clock there instead; the tutorial has its lesson card).
+    pub fn rule(self) -> Option<String> {
+        match self {
+            Twist::NoHold => Some("DEBUFF  NO HOLD".to_owned()),
+            Twist::Garbage(n) => Some(format!("DEBUFF  START WITH {n} GARBAGE")),
+            Twist::None | Twist::Survive(_) | Twist::Training => None,
+        }
+    }
+
     /// One line about it, for the stage card.
     pub fn describe(self) -> Option<String> {
         match self {

@@ -368,6 +368,11 @@ impl Audio {
         }
     }
 
+    /// A refused key (hold on a no-hold stage): a dull thud.
+    pub fn denied(&self) {
+        self.play(|b| &b.monster_hit, 0.3);
+    }
+
     /// Plays whatever a presented event sounds like.
     pub fn handle(&self, event: &Event) {
         match event {

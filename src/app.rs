@@ -146,11 +146,16 @@ struct Session {
     /// booked, the stars this match earned and whether it was the stage's first clear.
     stage: Option<usize>,
     no_hold: bool,
+    /// Seconds left on the "DENIED" flash after pressing hold on a no-hold stage.
+    hold_denied: f32,
     stars: Option<[bool; 3]>,
     first_clear: bool,
     /// The training stage's lessons.
     tutorial: Option<crate::tutorial::Tutorial>,
 }
+
+/// How long the hold panel flashes "DENIED" after a refused hold.
+const HOLD_DENIED_TIME: f32 = 0.9;
 
 impl Session {
     fn new(mode: Mode, opts: &Settings, shadow: usize) -> Self {
@@ -188,6 +193,7 @@ impl Session {
             quiz_cursor: false,
             stage: None,
             no_hold: false,
+            hold_denied: 0.0,
             stars: None,
             first_clear: false,
             tutorial: None,
@@ -292,6 +298,7 @@ impl Session {
             quiz_cursor: false,
             stage: None,
             no_hold: false,
+            hold_denied: 0.0,
             stars: None,
             first_clear: false,
             tutorial: None,
@@ -442,8 +449,12 @@ impl Session {
                 },
                 hold: self.input.held(Bind::Hold) && !self.no_hold,
             };
+            self.hold_denied = (self.hold_denied - dt).max(0.0);
             for action in self.input.poll(dt) {
                 if self.no_hold && action == crate::game::Action::Hold {
+                    // Say so rather than silently eating the key.
+                    self.hold_denied = HOLD_DENIED_TIME;
+                    audio.denied();
                     continue;
                 }
                 self.game.apply(if inverted { crate::quiz::invert(action) } else { action });
@@ -1527,7 +1538,7 @@ impl App {
                 render::draw_settings(&self.progress.settings, self.extra(), *tab, *row, *slot, *rebinding, self.settings_hover, back.is_some())
             }
             Screen::Skins { col, row } => render::draw_skins(&self.progress, *col, *row, self.skins_hover),
-            Screen::Play(s) => render::draw(&s.game, s.paused, &s.fx, &s.scene, sound_on, self.audio.music_on(), &self.progress.settings, s.battle.as_ref(), s.versus.as_ref(), s.reward.as_ref(), s.stage.map(|i| render::StageView { stage: i, no_hold: s.no_hold, stars: s.stars, first_clear: s.first_clear, tutorial: s.tutorial.clone(), keys: self.progress.settings.keys.clone() })),
+            Screen::Play(s) => render::draw(&s.game, s.paused, &s.fx, &s.scene, sound_on, self.audio.music_on(), &self.progress.settings, s.battle.as_ref(), s.versus.as_ref(), s.reward.as_ref(), s.stage.map(|i| render::StageView { stage: i, no_hold: s.no_hold, hold_denied: s.hold_denied / HOLD_DENIED_TIME, stars: s.stars, first_clear: s.first_clear, tutorial: s.tutorial.clone(), keys: self.progress.settings.keys.clone() })),
         }
     }
 }

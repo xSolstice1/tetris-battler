@@ -774,9 +774,21 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
     ui::text_shadow(&v, "BRAWL", LEFT_X + 88.0, 40.0, 34.0, hex(ui::PINK));
 
     panel(&v, "HOLD", LEFT_X, BOARD_Y, PANEL_W, 100.0);
-    if stage.as_ref().is_some_and(|s| s.no_hold) {
-        // A campaign twist: no hold this match.
-        ui::caps_centered(&v, "OFF", LEFT_X + PANEL_W / 2.0, ui::baseline(BOARD_Y + 54.0, 16.0), 16.0, hex(ui::TEXT3), 3.0);
+    if let Some(sv) = stage.as_ref().filter(|s| s.no_hold) {
+        // A campaign twist: no hold this match. Pressing it anyway flashes DENIED, shaking.
+        let cx = LEFT_X + PANEL_W / 2.0;
+        let k = sv.hold_denied.clamp(0.0, 1.0);
+        if k > 0.0 {
+            let rect = Rect::new(LEFT_X, BOARD_Y, PANEL_W, 100.0);
+            ui::fill(&v, rect, 8.0, with_alpha(hex(ui::PINK), 0.18 * k), with_alpha(hex(ui::PINK), 0.08 * k));
+            ui::stroke(&v, rect, 8.0, 2.0, with_alpha(hex(ui::PINK), 0.9 * k));
+            let dx = (get_time() as f32 * 70.0).sin() * 5.0 * k * k;
+            ui::caps_centered(&v, "DENIED", cx + dx, ui::baseline(BOARD_Y + 44.0, 18.0), 18.0, with_alpha(hex(ui::PINK), k.sqrt()), 3.0);
+            ui::caps_centered(&v, "NO HOLD THIS STAGE", cx, ui::baseline(BOARD_Y + 70.0, 10.0), 10.0, with_alpha(hex(ui::TEXT2), k.sqrt()), 1.5);
+        } else {
+            ui::caps_centered(&v, "OFF", cx, ui::baseline(BOARD_Y + 44.0, 16.0), 16.0, hex(ui::TEXT3), 3.0);
+            ui::caps_centered(&v, "NO HOLD THIS STAGE", cx, ui::baseline(BOARD_Y + 70.0, 10.0), 10.0, hex(ui::TEXT3), 1.5);
+        }
     } else if let Some(kind) = game.hold {
         let c = if game.hold_used { hex(0x4a5064) } else { piece_color(kind) };
         draw_mini_piece(&v, kind, LEFT_X + PANEL_W / 2.0, BOARD_Y + 50.0, c);
@@ -3294,6 +3306,8 @@ pub fn draw_online(lobby: &crate::app::Lobby, me: &str, progress: &Progress, hos
 pub struct StageView {
     pub stage: usize,
     pub no_hold: bool,
+    /// The "DENIED" flash after a refused hold, 1 fresh → 0 gone.
+    pub hold_denied: f32,
     /// Once booked: the stars earned, and whether it was the stage's first clear.
     pub stars: Option<[bool; 3]>,
     pub first_clear: bool,
@@ -3535,6 +3549,10 @@ fn draw_stage_banner(v: &View, sv: &StageView, vs: &Versus) {
     if let (Some(left), false) = (vs.survive_left(), vs.over()) {
         let label = format!("SURVIVE {}", stats::clock(left.ceil()));
         ui::pill_centered(v, cx, 56.0, &label, 13.0, hex(ui::GOLD), if left <= 10.0 { ui::Pill::Solid } else { ui::Pill::Soft });
+    } else if let (Some(rule), false) = (st.twist.rule(), vs.over()) {
+        // The stage's debuff, up for the whole match; it lights up when it bites.
+        let style = if sv.hold_denied > 0.0 { ui::Pill::Solid } else { ui::Pill::Soft };
+        ui::pill_centered(v, cx, 56.0, &rule, 12.0, hex(ui::ORANGE), style);
     }
 }
 
