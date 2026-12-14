@@ -9,6 +9,7 @@ mod bot;
 mod campaign;
 #[cfg(debug_assertions)]
 mod debug;
+mod dummy_art;
 mod fx;
 mod game;
 mod input;
@@ -27,6 +28,7 @@ mod save;
 mod skins;
 mod ui;
 mod stats;
+mod tutorial;
 mod versus;
 
 use macroquad::prelude::*;

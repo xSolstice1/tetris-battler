@@ -70,7 +70,15 @@ pub struct Versus {
     pub quiz: Option<Quiz>,
     /// Campaign: lasting this many seconds wins the match.
     pub survive: Option<f32>,
+    /// The training stage: the shadow (the dummy) never plays, and once `armed` every
+    /// line the player clears rises on its field at once.
+    pub training: bool,
+    pub armed: bool,
 }
+
+/// Garbage rows the training dummy starts under. It's knocked out once its stack reaches
+/// the top of its field, so `VISIBLE_ROWS - DUMMY_ROWS` lines finish it.
+pub const DUMMY_ROWS: u32 = 14;
 
 /// The stand-in profile for an online opponent (colour, labels; no bot, no portrait).
 pub const REMOTE: Profile = Profile {
@@ -131,7 +139,20 @@ impl Versus {
             party: None,
             quiz: profile.quiz.map(|rules| Quiz::new(rules, seed)),
             survive: None,
+            training: false,
+            armed: false,
         }
+    }
+
+    /// The training stage: the dummy, already under `DUMMY_ROWS` of garbage.
+    pub fn new_training(seed: u64, player: &mut Game) -> Self {
+        let mut vs = Versus::new(crate::bot::DUMMY, seed, player);
+        for _ in 0..DUMMY_ROWS {
+            vs.shadow.raise_now(1);
+        }
+        vs.shadow.take_events();
+        vs.training = true;
+        vs
     }
 
     /// An online match against `name`: both fields from `seed`.
@@ -268,8 +289,8 @@ impl Versus {
         if self.fighting() { self.quiz.as_ref().and_then(Quiz::warning) } else { None }
     }
 
-    /// The player picked option `i` of the question up. Wrong: a garbage line rises at once
-    /// (the question stays). Right first time: one queued line is forgiven.
+    /// The player picked option `i` of the question up. Wrong: a garbage line is queued, as
+    /// if sent (the question stays; a clear can still cancel it). Right first time: one queued line is forgiven.
     pub fn answer(&mut self, i: usize, player: &mut Game) {
         if !self.fighting() {
             return;
@@ -277,8 +298,9 @@ impl Versus {
         let Some(quiz) = &mut self.quiz else {
             return;
         };
+        // Penalty lines are garbage like any other: queued, and a clear can cancel them.
         let lines = quiz.answer(i);
-        player.raise_now(lines);
+        player.receive_garbage(lines);
         let events = quiz.take_events();
         if events.contains(&QuizEvent::Closed(Outcome::Correct)) {
             player.forgive_garbage(1);
@@ -291,7 +313,12 @@ impl Versus {
         if !self.fighting() {
             return;
         }
-        let lines = sent_by(event);
+        // Training: every cleared line counts once armed, and nothing before.
+        let lines = match event {
+            Event::LinesCleared(c) if self.training => if self.armed { c.lines() } else { 0 },
+            _ if self.training => 0,
+            _ => sent_by(event),
+        };
         if lines > 0 {
             self.sent += lines;
             if let Some(party) = &mut self.party {
@@ -300,6 +327,12 @@ impl Versus {
                 }
             } else if self.online() {
                 self.outbox.push(Msg::Garbage(lines));
+            } else if self.training {
+                self.shadow.raise_now(lines);
+                let top = crate::board::HIDDEN_ROWS;
+                if (0..crate::board::WIDTH).any(|x| self.shadow.board.get(x, top).is_some()) {
+                    self.shadow.game_over = true;
+                }
             } else {
                 self.shadow.receive_garbage(lines);
             }
@@ -339,7 +372,7 @@ impl Versus {
 
         if let Some(quiz) = &mut self.quiz {
             let lines = quiz.update(dt, player.grounded());
-            player.raise_now(lines);
+            player.receive_garbage(lines);
             self.events.extend(quiz.take_events().into_iter().map(VsEvent::Quiz));
         }
 
@@ -355,8 +388,11 @@ impl Versus {
             }
             return;
         }
-        self.bot.update(dt, &mut self.shadow);
-        self.shadow.tick(dt);
+        // The dummy just stands there.
+        if !self.training {
+            self.bot.update(dt, &mut self.shadow);
+            self.shadow.tick(dt);
+        }
         for event in self.shadow.take_events() {
             let lines = sent_by(&event);
             if lines > 0 {
@@ -409,6 +445,29 @@ mod tests {
             vs.update(dt, player);
             t += dt;
         }
+    }
+
+    #[test]
+    fn the_dummy_stands_still_until_armed_then_falls_to_a_few_lines() {
+        let (mut player, _) = start(SHADOWS[0]);
+        let mut vs = Versus::new_training(42, &mut player);
+        run(&mut vs, &mut player, COUNTDOWN + 30.0);
+        assert!(vs.fighting());
+        assert_eq!(vs.shadow.stats.pieces, 0, "it never plays");
+        assert_eq!(player.pending_garbage(), 0, "or attacks");
+        // A clear before the last lesson does nothing to it.
+        let clear = |n: usize| Event::LinesCleared(crate::game::LineClear { rows: (0..n).collect(), snapshot: Vec::new(), t_spin: false, back_to_back: false, combo: 0, perfect_clear: false, attack: 0, cancelled: 0 });
+        vs.on_player_event(&clear(2));
+        assert_eq!(vs.sent, 0);
+        vs.armed = true;
+        let mut lines = 0;
+        while !vs.over() && lines < 40 {
+            vs.on_player_event(&clear(1));
+            lines += 1;
+            run(&mut vs, &mut player, 0.05);
+        }
+        assert!(vs.player_won());
+        assert_eq!(lines, (crate::board::VISIBLE_ROWS as u32 - DUMMY_ROWS) as usize, "lines to knock it out");
     }
 
     #[test]
@@ -544,7 +603,8 @@ mod quiz_tests {
     }
 
     /// A frame that also counts garbage rising on the player's field.
-    fn frame_counting(vs: &mut Versus, player: &mut Game, dt: f32, rose: &mut u32) {
+    /// A frame, counting the garbage queued against the player during the update.
+    fn frame_counting(vs: &mut Versus, player: &mut Game, dt: f32, queued: &mut u32) {
         if vs.fighting() {
             player.tick(dt);
         }
@@ -553,8 +613,8 @@ mod quiz_tests {
         }
         vs.update(dt, player);
         for e in player.take_events() {
-            if let Event::GarbageRose { lines } = e {
-                *rose += lines;
+            if let Event::GarbageIncoming { lines } = e {
+                *queued += lines;
             }
             vs.on_player_event(&e);
         }
@@ -598,11 +658,11 @@ mod quiz_tests {
         let (pending, rows) = (player.pending_garbage(), garbage_rows(&player));
         vs.answer((answer + 1) % 4, &mut player);
         assert!(vs.field_frozen(), "a wrong answer keeps the question up");
-        assert_eq!(garbage_rows(&player), rows + 1, "the line rises at once");
-        assert_eq!(player.pending_garbage(), pending, "not queued, so it can't be cancelled");
+        assert_eq!(garbage_rows(&player), rows, "nothing rises at once");
+        assert_eq!(player.pending_garbage(), pending + 1, "the line is queued, so a clear can cancel it");
         vs.answer(answer, &mut player);
         assert!(!vs.field_frozen(), "right: play resumes");
-        assert_eq!(player.pending_garbage(), pending, "no forgiveness after a slip");
+        assert_eq!(player.pending_garbage(), pending + 1, "no forgiveness after a slip");
         assert_eq!(vs.take_events(), vec![VsEvent::Quiz(QuizEvent::Wrong), VsEvent::Quiz(QuizEvent::Closed(Outcome::Recovered))]);
     }
 
@@ -622,18 +682,20 @@ mod quiz_tests {
         let mut player = Game::new(14);
         let mut vs = Versus::new(terry(false), 14, &mut player);
         until_asked(&mut vs, &mut player);
-        let mut rose = 0;
+        let mut queued = 0;
         for _ in 0..(60.0 * 10.2) as u32 {
             let open = vs.field_frozen();
-            frame_counting(&mut vs, &mut player, 1.0 / 60.0, &mut rose);
+            let mut now = 0;
+            frame_counting(&mut vs, &mut player, 1.0 / 60.0, &mut now);
             if open && !vs.field_frozen() {
+                queued = now;
                 break;
             }
         }
         assert!(!vs.field_frozen());
         assert_eq!(vs.quiz.as_ref().unwrap().last.map(|l| l.0), Some(Outcome::Timeout));
         assert_eq!(vs.quiz.as_ref().unwrap().penalties, 1);
-        assert!(rose >= 1, "the line rose at once");
+        assert!(queued >= 1, "the timeout's line is queued, not raised");
     }
 
     #[test]

@@ -885,6 +885,9 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
         }
         if let Some(sv) = &stage {
             draw_stage_banner(&v, sv, vs);
+            if let (Some(t), false) = (&sv.tutorial, vs.over()) {
+                draw_lesson(&v, t, &sv.keys, vs, scene_still);
+            }
         }
         scene.draw_shots(&v);
     }
@@ -1348,6 +1351,8 @@ fn portrait(key: &str) -> Option<Texture2D> {
         "deon_nightmare" => include_bytes!("../assets/portraits/deon_nightmare.png"),
         "terrynator" => include_bytes!("../assets/portraits/terrynator.png"),
         "terrynator_nightmare" => include_bytes!("../assets/portraits/terrynator_nightmare.png"),
+        // The training dummy is drawn in code.
+        "dummy" => &[],
         _ => return None,
     };
     CACHE.with(|c| {
@@ -1355,7 +1360,7 @@ fn portrait(key: &str) -> Option<Texture2D> {
         if let Some((_, t)) = c.iter().find(|(k, _)| k == key) {
             return Some(t.clone());
         }
-        let t = Texture2D::from_file_with_format(bytes, Some(ImageFormat::Png));
+        let t = if bytes.is_empty() { Texture2D::from_image(&crate::dummy_art::portrait(192)) } else { Texture2D::from_file_with_format(bytes, Some(ImageFormat::Png)) };
         t.set_filter(FilterMode::Linear);
         c.push((key.to_owned(), t.clone()));
         Some(t)
@@ -1405,7 +1410,13 @@ fn draw_versus_panel(v: &View, vs: &Versus, still: bool) {
     let name = vs.name();
     text_mixed_shadow(v, name, tx, BOARD_Y + 32.0, if name.chars().count() > 8 { 30.0 } else { 40.0 }, accent);
     let w = ui::pill(v, tx, BOARD_Y + 52.0, p.rank, 11.0, accent, ui::Pill::Soft);
-    let pace = if vs.online() { "LIVE".to_owned() } else { format!("{:.0}-{:.0} PPM", p.ppm.0, p.ppm.1) };
+    let pace = if vs.online() {
+        "LIVE".to_owned()
+    } else if vs.training {
+        "NEVER ATTACKS".to_owned()
+    } else {
+        format!("{:.0}-{:.0} PPM", p.ppm.0, p.ppm.1)
+    };
     v.text(&pace, tx + w + 8.0, ui::baseline(BOARD_Y + 52.0, 15.0), 15.0, hex(ui::TEXT3));
 
     // Field.
@@ -3286,6 +3297,9 @@ pub struct StageView {
     /// Once booked: the stars earned, and whether it was the stage's first clear.
     pub stars: Option<[bool; 3]>,
     pub first_clear: bool,
+    /// The training stage's lessons, and the player's keys to show in them.
+    pub tutorial: Option<crate::tutorial::Tutorial>,
+    pub keys: crate::settings::Keys,
 }
 
 /// A five-pointed star, filled.
@@ -3328,9 +3342,9 @@ fn star_labels(stage: &crate::campaign::Stage) -> [String; 3] {
     [win, par, stage.goal.label()]
 }
 
-const CAMP_TOP: f32 = 128.0;
+const CAMP_TOP: f32 = 124.0;
 const CAMP_HEADER: f32 = 28.0;
-const CAMP_PITCH: f32 = 38.0;
+const CAMP_PITCH: f32 = 35.0;
 
 /// Stage `i`'s row on the campaign map (act headers sit above each act's first stage).
 fn campaign_row_rect(i: usize) -> Rect {
@@ -3430,7 +3444,11 @@ pub fn draw_campaign(selected: usize, hover: Option<MenuHit>, scene_on: bool, pr
         ui::caps(&v, label, x + 22.0, ui::baseline(cy, 11.0), ui::fit(&v, label, 11.0, col_w - 30.0).min(11.0), if got { hex(ui::GOLD) } else { hex(ui::TEXT2) }, 1.0);
     }
     let go = if open { "or click to play" } else { "locked" };
-    ui::hints(&v, cx, 736.0, &[("Up/Down", "or mouse to choose"), ("Enter", go), ("Esc", "back")], 13.0);
+    if progress.stage_stars(STAGES.len() - 1) > 0 {
+        ui::hints(&v, cx, 736.0, &[("Up/Down", "or mouse to choose"), ("Enter", go), ("C", "credits"), ("Esc", "back")], 13.0);
+    } else {
+        ui::hints(&v, cx, 736.0, &[("Up/Down", "or mouse to choose"), ("Enter", go), ("Esc", "back")], 13.0);
+    }
 }
 
 /// Characters of a dialogue line shown after `t` seconds (it types itself out).
@@ -3535,4 +3553,155 @@ fn draw_stage_stars(v: &View, sv: &StageView, top: f32) {
             ui::caps_right(v, "DONE", right, ui::baseline(cy, 11.0), 11.0, hex(ui::GOLD), 1.5);
         }
     }
+}
+
+/// The lesson up, on a card over the dummy's field: what to do, the keys for it, how many
+/// times so far, and a tick as each one is done.
+fn draw_lesson(v: &View, t: &crate::tutorial::Tutorial, keys: &crate::settings::Keys, vs: &Versus, still: bool) {
+    use crate::tutorial::LESSONS;
+    let l = t.lesson();
+    let teacher = crate::bot::find("luoyi_angel").unwrap_or(crate::bot::SHADOWS[0]);
+    let accent = hex(teacher.color);
+    let card = Rect::new(OPP_X - 6.0, OPP_Y + 36.0, MONSTER_PANEL_W - 16.0, 232.0);
+    // A pop as a new lesson comes up.
+    let pop = if still { 0.0 } else { (1.0 - t.since_done / 0.35).clamp(0.0, 1.0) };
+    let card = Rect::new(card.x - 6.0 * pop, card.y - 6.0 * pop, card.w + 12.0 * pop, card.h + 12.0 * pop);
+    ui::shadow(v, card, 12.0, 16.0, 6.0, 0.6);
+    ui::panel(v, card, &ui::Panel::card().radius(12.0).tint(accent, 0.1));
+    ui::stroke(v, card, 12.0, 1.5, with_alpha(accent, 0.55 + 0.4 * pop));
+    let (x, right) = (card.x + 16.0, card.right() - 16.0);
+    let face = 40.0;
+    draw_portrait(v, &teacher, x, card.y + 14.0, face, WHITE);
+    v.text_mixed(teacher.name, x + face + 10.0, ui::baseline(card.y + 26.0, 14.0), 14.0, accent);
+    let step = format!("LESSON {} / {}", (t.step + 1).min(LESSONS.len()), LESSONS.len());
+    ui::caps(v, &step, x + face + 10.0, ui::baseline(card.y + 46.0, 11.0), 11.0, hex(ui::TEXT3), 2.0);
+    // "NICE!" for a moment after each lesson.
+    if t.since_done < 1.2 {
+        ui::pill_right(v, right, card.y + 26.0, "NICE!", 11.0, hex(ui::GREEN), ui::Pill::Solid);
+    }
+    ui::text_shadow(v, l.title, x, card.y + 94.0, 28.0, WHITE);
+    for (i, row) in wrap(v, l.text, 16.0, card.w - 32.0).iter().enumerate().take(3) {
+        v.text(row, x, card.y + 120.0 + i as f32 * 21.0, 16.0, hex(ui::TEXT2));
+    }
+    let y = card.bottom() - 30.0;
+    if t.armed() {
+        // How much more it can take.
+        let need = crate::board::VISIBLE_ROWS as u32 - crate::versus::DUMMY_ROWS;
+        let left = need.saturating_sub(vs.sent);
+        let label = format!("{left} MORE LINE{}", if left == 1 { "" } else { "S" });
+        ui::pill(v, x, y, &label, 12.0, hex(ui::GOLD), ui::Pill::Solid);
+        return;
+    }
+    // The keys (each action's first key; both if it has two), then progress pips.
+    let mut kx = x;
+    for &b in l.binds {
+        for k in keys.get(b).iter().flatten().take(if l.binds.len() == 1 { 2 } else { 1 }) {
+            kx += ui::keycap(v, kx, y, &crate::settings::key_name(*k), 14.0) + 6.0;
+        }
+    }
+    for i in 0..l.need {
+        let px = right - (l.need - i) as f32 * 14.0 + 4.0;
+        let done = i < t.count;
+        v.circle(px, y, 4.5, if done { hex(ui::GREEN) } else { hex(0x2a3044) });
+    }
+}
+
+/// The credits' rows: (kind, text, sub), top to bottom.
+enum Credit {
+    Title,
+    Heading(&'static str),
+    Cast(crate::bot::Profile),
+    Line(&'static str),
+    Gap,
+    End,
+}
+
+fn credits() -> Vec<Credit> {
+    let mut c = vec![Credit::Title, Credit::Gap, Credit::Heading("STARRING")];
+    c.extend(crate::bot::SHADOWS.iter().copied().chain([crate::bot::DUMMY]).map(Credit::Cast));
+    c.extend([
+        Credit::Gap,
+        Credit::Heading("MADE BY"),
+        Credit::Line("xSolstice1"),
+        Credit::Gap,
+        Credit::Heading("MUSIC AND SOUND"),
+        Credit::Line("Played live by the game, note by note"),
+        Credit::Gap,
+        Credit::Heading("BUILT WITH"),
+        Credit::Line("Rust, macroquad and Supabase"),
+        Credit::Gap,
+        Credit::End,
+    ]);
+    c
+}
+
+fn credit_h(c: &Credit) -> f32 {
+    match c {
+        Credit::Title => 150.0,
+        Credit::Heading(_) => 40.0,
+        Credit::Cast(_) => 84.0,
+        Credit::Line(_) => 34.0,
+        Credit::Gap => 50.0,
+        Credit::End => 0.0,
+    }
+}
+
+/// Pixels the credits scroll per second.
+const CREDITS_SPEED: f32 = 42.0;
+
+/// Seconds until the credits have scrolled up to their last line (which then stays).
+pub fn credits_length() -> f32 {
+    let total: f32 = credits().iter().map(credit_h).sum();
+    (total + VIRTUAL_H * 0.5) / CREDITS_SPEED
+}
+
+/// The credits after the last stage: the cast (portraits and names), who made it, and a
+/// thank-you that stays once everything has scrolled past.
+pub fn draw_credits(t: f32, progress: &Progress, scene_on: bool) {
+    clear_background(hex(0x07080d));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::shadow(&crate::bot::find("deon").unwrap_or(crate::bot::SHADOWS[0])), scene_on);
+    let cx = CLASSIC_W / 2.0;
+    let t = t.min(credits_length());
+    let mut y = VIRTUAL_H - t * CREDITS_SPEED;
+    // Lines fade in over the hints at the bottom and out near the top.
+    let fade = |y: f32| ((y - 40.0) / 80.0).clamp(0.0, 1.0) * ((VIRTUAL_H - 70.0 - y) / 80.0).clamp(0.0, 1.0);
+    for c in credits() {
+        let h = credit_h(&c);
+        let a = fade(y + h / 2.0);
+        if a > 0.0 {
+            match &c {
+                Credit::Title => {
+                    let (bw, gap) = (ui::text_w(&v, "BLOCK", ui::DISPLAY), 24.0);
+                    let tx = cx - (bw + gap + ui::text_w(&v, "BRAWL", ui::DISPLAY)) / 2.0;
+                    ui::text_shadow(&v, "BLOCK", tx, y + 80.0, ui::DISPLAY, with_alpha(hex(ui::GOLD), a));
+                    ui::text_shadow(&v, "BRAWL", tx + bw + gap, y + 80.0, ui::DISPLAY, with_alpha(hex(ui::PINK), a));
+                    ui::caps_centered(&v, "THE CAMPAIGN", cx, y + 116.0, 14.0, with_alpha(hex(ui::TEXT2), a), 4.0);
+                }
+                Credit::Heading(h) => ui::caps_centered(&v, h, cx, y + 26.0, 14.0, with_alpha(hex(ui::GOLD), a), 4.0),
+                Credit::Cast(p) => {
+                    let face = 64.0;
+                    let fx = cx - 190.0;
+                    draw_portrait(&v, p, fx, y + 10.0, face, Color::new(1.0, 1.0, 1.0, a));
+                    v.text_mixed(p.name, fx + face + 18.0, y + 40.0, 22.0, with_alpha(hex(p.color), a));
+                    v.text(p.blurb, fx + face + 18.0, y + 64.0, ui::fit(&v, p.blurb, 14.0, 300.0), with_alpha(hex(ui::TEXT2), a));
+                }
+                Credit::Line(l) => v.text_centered(l, cx, y + 24.0, 20.0, with_alpha(WHITE, a)),
+                Credit::Gap | Credit::End => {}
+            }
+        }
+        y += h;
+    }
+    // Once it's all gone by: the thank-you, and your stars.
+    let end = credits_length();
+    let k = ((t - (end - 3.0)) / 3.0).clamp(0.0, 1.0);
+    if k > 0.0 {
+        ui::text_shadow_centered(&v, "THANK YOU FOR PLAYING", cx, 360.0, ui::TITLE, with_alpha(WHITE, k));
+        let stars = format!("{} / {}", progress.total_stars(), crate::campaign::STAGES.len() * 3);
+        let tw = ui::text_w(&v, &stars, 22.0);
+        star(&v, cx - tw / 2.0 - 14.0, 400.0, 10.0, with_alpha(hex(ui::GOLD), k));
+        v.text(&stars, cx - tw / 2.0 + 2.0, ui::baseline(400.0, 22.0), 22.0, with_alpha(hex(ui::GOLD), k));
+        v.text_centered("Every stage is still there for its stars.", cx, 444.0, 16.0, with_alpha(hex(ui::TEXT2), k));
+    }
+    ui::hints(&v, cx, 736.0, &[("Enter", "hold to speed up"), ("Esc", "back to the map")], 13.0);
 }

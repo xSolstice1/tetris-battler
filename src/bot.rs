@@ -51,6 +51,33 @@ pub struct Profile {
     pub quiz: Option<Rules>,
 }
 
+/// The training stage's opponent: it never plays, so it never attacks. It stands there,
+/// already half buried, until the player's clears finish the job (see `Versus::training`).
+pub const DUMMY: Profile = Profile {
+    name: "TRAINING DUMMY",
+    blurb: "Stuffed with straw. Doesn't fight back.",
+    rank: "PRACTICE",
+    ppm: (1.0, 1.0),
+    key_gap: 0.25,
+    sloppy: 1.0,
+    misdrop: 1.0,
+    stacks_for_quads: false,
+    holds: false,
+    lookahead: false,
+    spins: false,
+    pc_search: false,
+    color: 0xc9a46a,
+    portrait: "dummy",
+    tier: 0,
+    unlock: None,
+    quiz: None,
+};
+
+/// A shadow (or the training dummy) by portrait key.
+pub fn find(key: &str) -> Option<Profile> {
+    SHADOWS.iter().copied().chain([DUMMY]).find(|p| p.portrait == key)
+}
+
 /// Easiest first.
 pub const SHADOWS: [Profile; 10] = [
     Profile {

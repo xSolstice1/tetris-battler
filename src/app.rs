@@ -148,6 +148,8 @@ struct Session {
     no_hold: bool,
     stars: Option<[bool; 3]>,
     first_clear: bool,
+    /// The training stage's lessons.
+    tutorial: Option<crate::tutorial::Tutorial>,
 }
 
 impl Session {
@@ -188,6 +190,7 @@ impl Session {
             no_hold: false,
             stars: None,
             first_clear: false,
+            tutorial: None,
         }
     }
 
@@ -195,10 +198,20 @@ impl Session {
     fn new_stage(i: usize, opts: &Settings) -> Self {
         let i = i.min(STAGES.len() - 1);
         let stage = &STAGES[i];
-        let mut s = Session::new(Mode::Shadow, opts, stage.shadow_index());
+        let mut s = Session::new(Mode::Shadow, opts, stage.shadow_index().unwrap_or(0));
         s.stage = Some(i);
         match stage.twist {
             Twist::None => {}
+            // The dummy isn't a shadow: a fresh field against it, and the lessons.
+            Twist::Training => {
+                let seed = new_seed();
+                s.game = Game::new(seed);
+                let vs = Versus::new_training(seed, &mut s.game);
+                s.scene.set_theme(Theme::shadow(&vs.profile));
+                s.versus = Some(vs);
+                s.shadow = usize::MAX;
+                s.tutorial = Some(crate::tutorial::Tutorial::default());
+            }
             Twist::NoHold => s.no_hold = true,
             // One row at a time, so each has its own hole.
             Twist::Garbage(n) => {
@@ -281,6 +294,7 @@ impl Session {
             no_hold: false,
             stars: None,
             first_clear: false,
+            tutorial: None,
         }
     }
 
@@ -445,11 +459,21 @@ impl Session {
             }
             if let Some(vs) = &mut self.versus {
                 vs.on_player_event(&event);
+                // Lessons count what the player does; finishing the last arms the attack.
+                if let Some(t) = &mut self.tutorial {
+                    if vs.fighting() && t.on_event(&event) {
+                        audio.quiz(&crate::quiz::QuizEvent::Closed(crate::quiz::Outcome::Correct));
+                    }
+                    vs.armed = t.armed();
+                }
             }
             if matches!(event, Event::Locked { .. } | Event::Held | Event::GarbageRose { .. } | Event::GameOver) {
                 self.net_dirty = true;
             }
             self.fx.handle(&event);
+        }
+        if let Some(t) = &mut self.tutorial {
+            t.update(dt);
         }
         if let Some(vs) = &mut self.versus {
             vs.update(dt, &mut self.game);
@@ -503,6 +527,8 @@ enum Screen {
     /// A stage's dialogue, before its match (`outro` false) or after its first clear: the
     /// line showing and how long it has been up (it types itself out).
     Story { stage: usize, outro: bool, line: usize, t: f32 },
+    /// The credits (after the last stage, or C on the map once it's cleared): seconds in.
+    Credits { t: f32 },
     /// The settings screen: tab, focused row, focused key slot (controls), the action
     /// waiting for a key, and where Esc goes back to (a paused run, or the menu).
     Settings { tab: usize, row: usize, slot: usize, rebinding: Option<(Bind, usize)>, back: Option<Box<Session>> },
@@ -644,7 +670,7 @@ impl App {
         if s.reward.is_some() || !s.over() {
             return;
         }
-        let key = (s.mode == Mode::Shadow).then(|| SHADOWS[s.shadow.min(SHADOWS.len() - 1)].portrait);
+        let key = (s.mode == Mode::Shadow).then(|| s.versus.as_ref().map_or("unknown", |vs| vs.profile.portrait));
         // (Online matches only earn XP; they keep no per-opponent record.)
         let run = s.run();
         s.reward = Some(self.progress.finish(&run, key));
@@ -703,7 +729,7 @@ impl App {
             Screen::Select { selected } => Some(Track::shadow(SHADOWS[selected].tier)),
             Screen::Campaign { selected } => Some(Track::shadow(STAGES[selected].profile().tier)),
             Screen::Story { stage, outro: false, .. } => Some(Track::shadow(STAGES[stage].profile().tier)),
-            Screen::Story { .. } | Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
+            Screen::Story { .. } | Screen::Credits { .. } | Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
         };
         if let Some(track) = next {
             self.audio.prefetch_music(track);
@@ -719,7 +745,7 @@ impl App {
         let track = match s.mode {
             Mode::Classic => Track::Classic,
             Mode::Battler => Track::Battler,
-            Mode::Shadow => Track::shadow(SHADOWS[s.shadow.min(SHADOWS.len() - 1)].tier),
+            Mode::Shadow => Track::shadow(s.versus.as_ref().map_or(0, |vs| vs.profile.tier)),
             Mode::Online => Track::shadow(5),
         };
         Mood::play(track, &s.game, s.battle.as_ref(), s.versus.as_ref(), s.paused)
@@ -828,6 +854,16 @@ impl App {
             Screen::Select { .. } => self.select_update(),
             Screen::Campaign { .. } => self.campaign_update(),
             Screen::Story { .. } => self.story_update(dt),
+            Screen::Credits { t } => {
+                // Enter held runs them four times as fast; Esc (or Enter at the end) leaves.
+                let fast = is_key_down(KeyCode::Enter) || is_key_down(KeyCode::Space) || is_mouse_button_down(MouseButton::Left);
+                *t += dt * if fast { 4.0 } else { 1.0 };
+                let done = *t >= render::credits_length();
+                if is_key_pressed(KeyCode::Escape) || (done && (is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space))) {
+                    return Some(Screen::Campaign { selected: STAGES.len() - 1 });
+                }
+                None
+            }
             Screen::Skins { .. } => self.skins_update(),
             Screen::Settings { .. } => self.settings_update(),
             Screen::Play(session) if session.room.is_some() => {
@@ -947,7 +983,12 @@ impl App {
         match entry {
             Entry::Play(mode) => self.start(mode, 0),
             // On the first stage not yet cleared.
-            Entry::Campaign => Screen::Campaign { selected: (0..STAGES.len()).find(|&i| self.progress.stage_stars(i) == 0).unwrap_or(STAGES.len() - 1) },
+            // (Someone who has played skips past the optional tutorial.)
+            Entry::Campaign => {
+                let played = self.progress.total_stars() > 0;
+                let next = (0..STAGES.len()).find(|&i| self.progress.stage_stars(i) == 0 && !(played && STAGES[i].training()));
+                Screen::Campaign { selected: next.unwrap_or(STAGES.len() - 1) }
+            }
             Entry::Settings => settings_screen(None),
             Entry::Ranks => {
                 for mode in account::Mode::ALL {
@@ -1138,6 +1179,10 @@ impl App {
             set_mouse_cursor(CursorIcon::Default);
             return Some(Screen::Story { stage: i, outro: false, line: 0, t: 0.0 });
         }
+        if is_key_pressed(KeyCode::C) && self.progress.stage_stars(STAGES.len() - 1) > 0 {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::Credits { t: 0.0 });
+        }
         if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
             set_mouse_cursor(CursorIcon::Default);
             return Some(Screen::Menu { selected: menu_index(Entry::Campaign) });
@@ -1171,7 +1216,9 @@ impl App {
         if !done {
             return None;
         }
-        Some(if *outro {
+        Some(if *outro && *stage + 1 == STAGES.len() {
+            Screen::Credits { t: 0.0 }
+        } else if *outro {
             Screen::Campaign { selected: (*stage + 1).min(STAGES.len() - 1) }
         } else {
             Screen::Play(Box::new(Session::new_stage(*stage, &self.progress.settings)))
@@ -1471,6 +1518,7 @@ impl App {
                 render::warm_portraits();
             }
             Screen::Campaign { selected } => render::draw_campaign(*selected, self.hover, self.progress.settings.scene, &self.progress),
+            Screen::Credits { t } => render::draw_credits(*t, &self.progress, self.progress.settings.scene),
             Screen::Story { stage, outro, line, t } => render::draw_story(*stage, *outro, *line, *t, self.progress.settings.scene),
             Screen::Select { selected } => render::draw_select(&SHADOWS, *selected, self.hover, self.progress.settings.scene, &self.progress),
             Screen::Online(lobby) => render::draw_online(lobby, &self.player_name, &self.progress, crate::net::is_host()),
@@ -1479,7 +1527,7 @@ impl App {
                 render::draw_settings(&self.progress.settings, self.extra(), *tab, *row, *slot, *rebinding, self.settings_hover, back.is_some())
             }
             Screen::Skins { col, row } => render::draw_skins(&self.progress, *col, *row, self.skins_hover),
-            Screen::Play(s) => render::draw(&s.game, s.paused, &s.fx, &s.scene, sound_on, self.audio.music_on(), &self.progress.settings, s.battle.as_ref(), s.versus.as_ref(), s.reward.as_ref(), s.stage.map(|i| render::StageView { stage: i, no_hold: s.no_hold, stars: s.stars, first_clear: s.first_clear })),
+            Screen::Play(s) => render::draw(&s.game, s.paused, &s.fx, &s.scene, sound_on, self.audio.music_on(), &self.progress.settings, s.battle.as_ref(), s.versus.as_ref(), s.reward.as_ref(), s.stage.map(|i| render::StageView { stage: i, no_hold: s.no_hold, stars: s.stars, first_clear: s.first_clear, tutorial: s.tutorial.clone(), keys: self.progress.settings.keys.clone() })),
         }
     }
 }

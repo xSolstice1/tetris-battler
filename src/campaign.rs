@@ -50,6 +50,8 @@ pub enum Twist {
     Garbage(u32),
     /// Win by lasting this many seconds (topping them out still counts).
     Survive(f32),
+    /// The tutorial: lessons over the training dummy, which never fights back.
+    Training,
 }
 
 impl Twist {
@@ -60,6 +62,7 @@ impl Twist {
             Twist::NoHold => Some("NO HOLD".to_owned()),
             Twist::Garbage(n) => Some(format!("{n} GARBAGE")),
             Twist::Survive(s) => Some(format!("SURVIVE {}", crate::stats::clock(s))),
+            Twist::Training => Some("TUTORIAL".to_owned()),
         }
     }
 
@@ -70,6 +73,7 @@ impl Twist {
             Twist::NoHold => Some("Your hold is switched off.".to_owned()),
             Twist::Garbage(n) => Some(format!("You start with {n} rows of garbage. Dig out.")),
             Twist::Survive(s) => Some(format!("You don't have to win: last {} and it counts.", crate::stats::clock(s))),
+            Twist::Training => Some("Luoyi Angel shows you the basics on a dummy that never fights back. Optional.".to_owned()),
         }
     }
 }
@@ -139,11 +143,17 @@ pub struct Stage {
 
 impl Stage {
     pub fn profile(&self) -> Profile {
-        SHADOWS[self.shadow_index()]
+        crate::bot::find(self.shadow).unwrap_or(SHADOWS[0])
     }
 
-    pub fn shadow_index(&self) -> usize {
-        SHADOWS.iter().position(|p| p.portrait == self.shadow).unwrap_or(0)
+    /// Index into `SHADOWS` (None for the training dummy, which isn't one).
+    pub fn shadow_index(&self) -> Option<usize> {
+        SHADOWS.iter().position(|p| p.portrait == self.shadow)
+    }
+
+    /// The tutorial: optional, so it never locks the stage after it.
+    pub fn training(&self) -> bool {
+        self.twist == Twist::Training
     }
 }
 
@@ -158,7 +168,27 @@ pub const ACTS: [Act; 2] = [
 ];
 
 /// Every stage, in order.
-pub const STAGES: [Stage; 11] = [
+pub const STAGES: [Stage; 12] = [
+    Stage {
+        id: "0",
+        act: 0,
+        title: "TRAINING",
+        shadow: "dummy",
+        twist: Twist::Training,
+        par: 180.0,
+        goal: Goal::Quads(1),
+        intro: &[
+            narr("Before the shadows, there's the practice room."),
+            say("luoyi_angel", "Welcome! This is the training dummy. Say hi."),
+            say("dummy", "..."),
+            say("luoyi_angel", "It won't fight back, I promise. I'll walk you through the basics, one at a time."),
+            say("luoyi_angel", "Watch the card on the dummy's side. It tells you what to try next."),
+        ],
+        outro: &[
+            say("luoyi_angel", "You knocked it flat! You're ready for the real thing."),
+            say("dummy", "...ow."),
+        ],
+    },
     Stage {
         id: "1-1",
         act: 0,
@@ -390,13 +420,13 @@ mod tests {
     #[test]
     fn every_stage_faces_a_real_shadow_and_ids_are_unique() {
         for (i, s) in STAGES.iter().enumerate() {
-            assert!(SHADOWS.iter().any(|p| p.portrait == s.shadow), "{}: no shadow {}", s.id, s.shadow);
+            assert!(crate::bot::find(s.shadow).is_some(), "{}: no shadow {}", s.id, s.shadow);
             assert_eq!(index_of(s.id), Some(i), "duplicate id {}", s.id);
             assert!(s.act < ACTS.len());
             assert!(!s.intro.is_empty() && !s.outro.is_empty(), "{} needs dialogue", s.id);
             for l in s.intro.iter().chain(s.outro) {
                 if let Who::Shadow(k) = l.who {
-                    assert!(SHADOWS.iter().any(|p| p.portrait == k), "{}: speaker {k}", s.id);
+                    assert!(crate::bot::find(k).is_some(), "{}: speaker {k}", s.id);
                 }
             }
         }
@@ -409,13 +439,15 @@ mod tests {
             let nightmare = p.portrait.ends_with("nightmare");
             assert_eq!(act, Some(if nightmare { 1 } else { 0 }), "{}", p.name);
         }
+        // Only the first stage is the tutorial.
+        assert!(STAGES[0].training() && STAGES.iter().skip(1).all(|s| !s.training()));
         // The acts run in order.
         assert!(STAGES.windows(2).all(|w| w[0].act <= w[1].act));
     }
 
     #[test]
     fn stars_need_the_win_then_par_and_goal() {
-        let stage = &STAGES[0];
+        let stage = &STAGES[1];
         let mut m = win(stage.par + 1.0);
         assert_eq!(stars(stage, &m), [true, false, false]);
         m.time = stage.par;

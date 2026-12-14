@@ -157,8 +157,10 @@ impl Progress {
     }
 
     /// A campaign stage can be played: it's the first, or the one before it is cleared.
+    /// (The tutorial is optional: it never locks the stage after it.)
     pub fn stage_open(&self, i: usize) -> bool {
-        i == 0 || self.stage_stars(i - 1) > 0
+        let stages = &crate::campaign::STAGES;
+        i == 0 || self.stage_stars(i - 1) > 0 || self.stage_stars(i) > 0 || stages.get(i - 1).is_some_and(|s| s.training())
     }
 
     /// Books stars on campaign stage `i`, keeping the best. Returns whether it was the
