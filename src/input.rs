@@ -56,6 +56,11 @@ impl Input {
         self.keys.keys(b).any(is_key_pressed)
     }
 
+    /// The Chaos move key was pressed this frame.
+    pub fn ability_pressed(&self) -> bool {
+        self.pressed(Bind::Ability)
+    }
+
     fn down(&self, b: Bind) -> bool {
         self.keys.keys(b).any(is_key_down)
     }
@@ -85,7 +90,7 @@ impl Input {
 
     pub fn poll(&mut self, dt: f32) -> Vec<Action> {
         let mut out = Vec::new();
-        self.presses += Bind::ALL.iter().flat_map(|&b| self.keys.keys(b)).filter(|&k| is_key_pressed(k)).count() as u32;
+        self.presses += Bind::ALL.iter().filter(|&&b| b != Bind::Ability).flat_map(|&b| self.keys.keys(b)).filter(|&k| is_key_pressed(k)).count() as u32;
 
         if self.pressed(Bind::Hold) {
             out.push(Action::Hold);

@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use crate::bag::{Bag, Rng};
-use crate::board::{Board, Cell, HIDDEN_ROWS, Row, WIDTH};
+use crate::board::{Board, Cell, Curse, HIDDEN_ROWS, Row, TOTAL_ROWS, WIDTH};
 use crate::piece::PieceKind;
 use crate::stats::Stats;
 
@@ -38,6 +38,14 @@ const BACK_TO_BACK_ATTACK: u32 = 1;
 const PERFECT_CLEAR_ATTACK: u32 = 10;
 /// At most this many garbage rows rise per lock; the rest wait for the next one.
 const MAX_GARBAGE_PER_LOCK: u32 = 8;
+/// Pieces a bomb waits on the field before it goes off...
+pub const BOMB_FUSE: u32 = 8;
+/// ...and the garbage rows it raises when it does.
+const BOMB_BLAST: u32 = 2;
+/// Vines creep up a cell every this many pieces.
+pub const VINE_EVERY: u32 = 3;
+/// Rows a revive leaves at the bottom of the field.
+const REVIVE_KEEP: usize = 4;
 
 /// Attack value of a clear, before it cancels any incoming garbage.
 pub fn attack_for(lines: u32, t_spin: bool, back_to_back: bool, combo: u32, perfect_clear: bool) -> u32 {
@@ -59,11 +67,12 @@ pub fn attack_for(lines: u32, t_spin: bool, back_to_back: bool, combo: u32, perf
     attack
 }
 
-/// A chunk of incoming garbage: rows share one hole column.
+/// A chunk of incoming garbage: rows share one hole column (and any curse).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Garbage {
     lines: u32,
     hole: usize,
+    curse: Curse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +147,19 @@ pub enum Event {
     GarbageIncoming { lines: u32 },
     /// Queued garbage just pushed the stack up.
     GarbageRose { lines: u32 },
+    /// Ice rows (pre-clear indices) were filled and cracked instead of clearing.
+    IceCracked { rows: Vec<usize> },
+    /// A clear took a bomb with it before it went off.
+    BombDefused,
+    /// A bomb's fuse ran out: more garbage rose.
+    BombExploded { lines: u32 },
+    VinesGrew { cells: u32 },
+    /// Tug of War: wall rows came in (the rope moved toward us) or went (away).
+    WallsMoved { delta: i32 },
+    /// Garbage dug out by an effect (a heal, Wings).
+    Lifted { rows: u32 },
+    /// A revive cleared the field instead of the game ending.
+    Revived,
     GameOver,
 }
 
@@ -163,6 +185,10 @@ pub struct Game {
     auto_level: bool,
     combo: i32,
     back_to_back: bool,
+    /// Pieces left before the bombs on the field go off (None: no bombs).
+    pub bomb_fuse: Option<u32>,
+    /// Pieces locked with vines on the field (they grow every `VINE_EVERY`).
+    vine_clock: u32,
     gravity_acc: f32,
     lock_timer: f32,
     lock_resets: u32,
@@ -206,6 +232,8 @@ impl Game {
             auto_level: true,
             combo: -1,
             back_to_back: false,
+            bomb_fuse: None,
+            vine_clock: 0,
             gravity_acc: 0.0,
             lock_timer: 0.0,
             lock_resets: 0,
@@ -292,19 +320,141 @@ impl Game {
     /// Queues garbage against this player. It rises on their next lock that
     /// doesn't clear lines, unless their clears cancel it first.
     pub fn receive_garbage(&mut self, lines: u32) {
+        self.receive_cursed(lines, Curse::None);
+    }
+
+    /// Queues cursed garbage (Chaos).
+    pub fn receive_cursed(&mut self, lines: u32, curse: Curse) {
         if lines == 0 || self.game_over {
             return;
         }
         let hole = self.garbage_rng.below(WIDTH);
-        self.pending_garbage.push_back(Garbage { lines, hole });
+        self.pending_garbage.push_back(Garbage { lines, hole, curse });
         self.events.push(Event::GarbageIncoming { lines });
+    }
+
+    /// The curses waiting in the incoming garbage, oldest first.
+    pub fn pending_curses(&self) -> Vec<(u32, Curse)> {
+        self.pending_garbage.iter().map(|g| (g.lines, g.curse)).collect()
+    }
+
+    /// Wall rows at the bottom (Tug of War).
+    pub fn walls(&self) -> u32 {
+        self.board.walls() as u32
+    }
+
+    /// Tug of War: `n` wall rows come in under the stack (the rope moved toward us).
+    /// Tops out if the stack is pushed off the top.
+    pub fn push_walls(&mut self, n: u32) {
+        if n == 0 || self.game_over {
+            return;
+        }
+        let fits = self.board.push_walls(n as usize);
+        self.events.push(Event::WallsMoved { delta: n as i32 });
+        self.settle(fits);
+    }
+
+    /// Tug of War: up to `n` of our wall rows go (the rope moved away). Returns how many.
+    pub fn pull_walls(&mut self, n: u32) -> u32 {
+        if self.game_over {
+            return 0;
+        }
+        let k = self.board.pull_walls(n as usize) as u32;
+        if k > 0 {
+            self.events.push(Event::WallsMoved { delta: -(k as i32) });
+            self.settle(true);
+        }
+        k
+    }
+
+    /// Digs out the `n` lowest garbage rows (a heal). Returns how many there were.
+    pub fn heal(&mut self, n: u32) -> u32 {
+        if self.game_over {
+            return 0;
+        }
+        let k = (0..n).take_while(|_| self.board.remove_lowest_garbage()).count() as u32;
+        if k > 0 {
+            self.events.push(Event::Lifted { rows: k });
+            self.settle(true);
+            self.check_bombs();
+        }
+        k
+    }
+
+    /// Takes the bottom `n` rows out, whatever is in them (Wings). Returns how many held
+    /// anything.
+    pub fn lift(&mut self, n: u32) -> u32 {
+        if self.game_over {
+            return 0;
+        }
+        let k = self.board.lift_bottom(n as usize) as u32;
+        self.events.push(Event::Lifted { rows: k });
+        self.settle(true);
+        self.check_bombs();
+        k
+    }
+
+    /// Every cursed cell on the field turns plain (Tidy Up), and the waiting garbage loses
+    /// its curses. Returns how many cells changed.
+    pub fn purify(&mut self) -> u32 {
+        for g in &mut self.pending_garbage {
+            g.curse = Curse::None;
+        }
+        let n = self.board.purify() as u32;
+        self.check_bombs();
+        n
+    }
+
+    /// Clears the top of a topped-out field (a revive): only the bottom `REVIVE_KEEP` rows
+    /// stay, the incoming garbage goes, and play goes on with the next piece.
+    pub fn revive(&mut self) {
+        if !self.game_over {
+            return;
+        }
+        let floor = TOTAL_ROWS - self.board.walls();
+        for y in 0..floor.saturating_sub(REVIVE_KEEP) {
+            for x in 0..WIDTH {
+                self.board.put(x, y, None);
+            }
+        }
+        self.pending_garbage.clear();
+        self.bomb_fuse = None;
+        self.events.retain(|e| *e != Event::GameOver);
+        self.events.push(Event::Revived);
+        self.game_over = false;
+        self.hold_used = false;
+        let kind = self.pop_next();
+        self.spawn(kind);
+    }
+
+    /// After the stack moved under the falling piece: lifts the piece clear of it (a few
+    /// rows at most), and tops out if `fits` is false or it can't be.
+    fn settle(&mut self, fits: bool) {
+        let a = self.active;
+        let mut y = a.y;
+        while !self.board.fits(a.kind, a.rot, a.x, y) && y > a.y - 8 {
+            y -= 1;
+        }
+        let ok = fits && self.board.fits(a.kind, a.rot, a.x, y);
+        self.active.y = y;
+        self.lowest_y = self.lowest_y.min(y);
+        if !ok {
+            self.end_game();
+        }
+    }
+
+    /// No bombs left on the field: no fuse.
+    fn check_bombs(&mut self) {
+        if self.board.count(Cell::Bomb) == 0 {
+            self.bomb_fuse = None;
+        }
     }
 
     /// Shows `lines` of garbage waiting (a remote player's mirror; nothing will rise).
     pub fn mirror_pending(&mut self, lines: u32) {
         self.pending_garbage.clear();
         if lines > 0 {
-            self.pending_garbage.push_back(Garbage { lines, hole: 0 });
+            self.pending_garbage.push_back(Garbage { lines, hole: 0, curse: Curse::None });
         }
     }
 
@@ -529,22 +679,40 @@ impl Game {
         let above = piece.cells().iter().all(|&(_, y)| y < HIDDEN_ROWS as i32);
 
         self.stats.pieces += 1;
-        let rows = self.board.full_rows();
+        // Filled ice rows crack (and stay) instead of clearing.
+        let (ice, rows): (Vec<usize>, Vec<usize>) = self.board.full_rows().into_iter().partition(|&y| self.board.row(y).contains(&Some(Cell::Ice)));
+        for &y in &ice {
+            let hole = self.garbage_rng.below(WIDTH);
+            self.board.crack(y, hole);
+        }
+        if !ice.is_empty() {
+            self.events.push(Event::IceCracked { rows: ice.clone() });
+        }
         let cleared = rows.len();
         let snapshot: Vec<Row> = rows.iter().map(|&y| self.board.row(y)).collect();
         self.stats.garbage_cleared += snapshot
             .iter()
-            .filter(|row| row.contains(&Some(Cell::Garbage)))
+            .filter(|row| row.iter().flatten().any(|c| c.is_garbage()))
             .count() as u32;
+        let bombs = self.board.count(Cell::Bomb);
         self.board.remove_rows(&rows);
+        if bombs > self.board.count(Cell::Bomb) {
+            self.events.push(Event::BombDefused);
+            self.check_bombs();
+        }
         self.score_clear(rows, snapshot, t_spin);
-        if above && cleared == 0 {
+        let busy = cleared > 0 || !ice.is_empty();
+        if above && !busy {
             self.end_game();
             return;
         }
 
-        // Garbage only rises when the lock didn't clear anything.
-        if cleared == 0 && !self.raise_garbage() {
+        // Garbage only rises when the lock didn't clear (or crack) anything.
+        if !busy && !self.raise_garbage() {
+            self.end_game();
+            return;
+        }
+        if !self.tick_curses() {
             self.end_game();
             return;
         }
@@ -552,6 +720,42 @@ impl Game {
         self.hold_used = false;
         let kind = self.pop_next();
         self.spawn_with(kind, true);
+    }
+
+    /// A piece went down: bombs burn their fuse (and go off at zero), vines grow. False if
+    /// that topped the player out.
+    fn tick_curses(&mut self) -> bool {
+        let mut fits = true;
+        if self.board.count(Cell::Bomb) > 0 {
+            let fuse = match self.bomb_fuse {
+                None => BOMB_FUSE,
+                Some(f) => f.saturating_sub(1),
+            };
+            if fuse == 0 {
+                self.board.replace(Cell::Bomb, Some(Cell::Garbage));
+                let hole = self.garbage_rng.below(WIDTH);
+                fits &= self.board.push_garbage(BOMB_BLAST as usize, hole);
+                self.bomb_fuse = None;
+                self.events.push(Event::BombExploded { lines: BOMB_BLAST });
+                self.events.push(Event::GarbageRose { lines: BOMB_BLAST });
+            } else {
+                self.bomb_fuse = Some(fuse);
+            }
+        } else {
+            self.bomb_fuse = None;
+        }
+        if self.board.count(Cell::Vine) > 0 {
+            self.vine_clock += 1;
+            if self.vine_clock % VINE_EVERY == 0 {
+                let cells = self.board.grow_vines() as u32;
+                if cells > 0 {
+                    self.events.push(Event::VinesGrew { cells });
+                }
+            }
+        } else {
+            self.vine_clock = 0;
+        }
+        fits
     }
 
     /// Raises up to `MAX_GARBAGE_PER_LOCK` queued rows. False if that topped the player out.
@@ -564,7 +768,12 @@ impl Game {
                 break;
             };
             let n = chunk.lines.min(budget);
-            fits &= self.board.push_garbage(n as usize, chunk.hole);
+            let spot = self.garbage_rng.below(WIDTH);
+            fits &= self.board.push_cursed(n as usize, chunk.hole, chunk.curse, spot);
+            // A curse marks one chunk once (a split chunk's second half rises plain).
+            if matches!(chunk.curse, Curse::Bomb | Curse::Vine) {
+                chunk.curse = Curse::None;
+            }
             chunk.lines -= n;
             budget -= n;
             raised += n;
@@ -1000,6 +1209,106 @@ mod tests {
         g.apply(Action::HardDrop);
         assert_eq!(g.active.kind, PieceKind::T, "spawned the held piece");
         assert!(g.hold_used);
+    }
+
+    /// Fills `rows` bottom rows except column 9, as `cell`.
+    fn fill_except_right(g: &mut Game, rows: usize, cell: Cell) {
+        for y in TOTAL_ROWS - rows..TOTAL_ROWS {
+            for x in 0..WIDTH - 1 {
+                g.board.put(x, y, Some(cell));
+            }
+        }
+    }
+
+    #[test]
+    fn a_filled_ice_row_cracks_and_needs_a_second_clear() {
+        let mut g = game_with(PieceKind::I);
+        fill_except_right(&mut g, 4, Cell::Ice);
+        drop_i_into_right_well(&mut g);
+        let events = g.take_events();
+        assert!(events.iter().any(|e| matches!(e, Event::IceCracked { rows } if rows.len() == 4)));
+        assert!(clears(&events).is_empty(), "nothing cleared");
+        assert_eq!(g.lines, 0);
+        let bottom = TOTAL_ROWS - 1;
+        for y in bottom - 3..=bottom {
+            assert_eq!((0..WIDTH).filter(|&x| g.board.get(x, y).is_none()).count(), 1, "one new hole");
+            assert!(!g.board.row(y).contains(&Some(Cell::Ice)));
+        }
+    }
+
+    #[test]
+    fn a_bomb_goes_off_unless_cleared_in_time() {
+        let mut g = game_with(PieceKind::O);
+        g.receive_cursed(1, Curse::Bomb);
+        let mut exploded = false;
+        for _ in 0..BOMB_FUSE + 2 {
+            g.spawn(PieceKind::O);
+            g.apply(Action::HardDrop);
+            exploded |= g.take_events().iter().any(|e| matches!(e, Event::BombExploded { .. }));
+        }
+        assert!(exploded);
+        assert_eq!(g.board.count(Cell::Bomb), 0);
+        assert_eq!(g.bomb_fuse, None);
+    }
+
+    #[test]
+    fn clearing_a_bomb_defuses_it() {
+        let mut g = game_with(PieceKind::I);
+        fill_except_right(&mut g, 4, Cell::Garbage);
+        g.board.put(0, TOTAL_ROWS - 1, Some(Cell::Bomb));
+        g.bomb_fuse = Some(3);
+        drop_i_into_right_well(&mut g);
+        assert!(g.take_events().contains(&Event::BombDefused));
+        assert_eq!(g.bomb_fuse, None);
+    }
+
+    #[test]
+    fn vines_creep_up_every_few_pieces() {
+        let mut g = game_with(PieceKind::O);
+        g.receive_cursed(1, Curse::Vine);
+        g.apply(Action::HardDrop);
+        let start = g.board.count(Cell::Vine);
+        assert_eq!(start, 1);
+        for _ in 0..VINE_EVERY * 2 {
+            g.spawn(PieceKind::I);
+            g.apply(Action::RotateCw);
+            for _ in 0..10 {
+                g.apply(Action::MoveLeft);
+            }
+            g.apply(Action::HardDrop);
+        }
+        assert!(g.board.count(Cell::Vine) > start);
+    }
+
+    #[test]
+    fn walls_move_the_stack_and_lift_the_piece() {
+        let mut g = game_with(PieceKind::O);
+        g.push_walls(5);
+        assert_eq!(g.walls(), 5);
+        g.apply(Action::HardDrop);
+        assert_eq!(g.board.get(4, TOTAL_ROWS - 6), Some(Cell::Piece(PieceKind::O)));
+        assert_eq!(g.pull_walls(9), 5);
+        assert_eq!(g.board.get(4, TOTAL_ROWS - 1), Some(Cell::Piece(PieceKind::O)));
+        g.push_walls(TOTAL_ROWS as u32);
+        assert!(g.game_over, "walls can push a stack off the top");
+    }
+
+    #[test]
+    fn heal_lift_purify_and_revive() {
+        let mut g = game_with(PieceKind::O);
+        g.receive_cursed(3, Curse::Ice);
+        g.apply(Action::HardDrop);
+        assert_eq!(g.heal(1), 1);
+        assert!(g.purify() > 0);
+        assert_eq!(g.board.count(Cell::Ice), 0);
+        g.lift(10);
+        assert!(g.board.is_empty());
+        g.board.push_garbage(30, 0);
+        g.game_over = true;
+        g.revive();
+        assert!(!g.game_over);
+        assert!(g.take_events().contains(&Event::Revived));
+        assert!((0..TOTAL_ROWS - REVIVE_KEEP).all(|y| g.board.row(y).iter().all(Option::is_none)));
     }
 
     #[test]

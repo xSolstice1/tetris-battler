@@ -6,7 +6,9 @@
 //!
 //! Pure logic: the session feeds it the player's events and calls `update`.
 
+use crate::board::Curse;
 use crate::bot::{Bot, Profile};
+use crate::chaos::{self, Chaos, Fighter, Kind, Move, Outgoing, Side};
 use crate::online::Msg;
 use crate::party::Party;
 use crate::game::{Event, Game};
@@ -40,6 +42,10 @@ pub enum VsEvent {
     Received { lines: u32 },
     /// Terrynator's quiz and glitches.
     Quiz(QuizEvent),
+    /// Chaos: a move was cast (by the player if `mine`).
+    Cast { mine: bool, fighter: Fighter },
+    /// Chaos: a clear set off an element.
+    Element { mine: bool },
 }
 
 pub struct Versus {
@@ -74,6 +80,12 @@ pub struct Versus {
     /// line the player clears rises on its field at once.
     pub training: bool,
     pub armed: bool,
+    /// Block Brawl: CHAOS (fighters, meters, elements, relics), and Tug of War's walls.
+    pub chaos: Option<Chaos>,
+    pub tug: bool,
+    /// The player's clears, resolved by Chaos, waiting to be sent (and healed) next update.
+    queued: Vec<Outgoing>,
+    seed: u64,
 }
 
 /// Garbage rows the training dummy starts under. It's knocked out once its stack reaches
@@ -143,7 +155,213 @@ impl Versus {
             survive: None,
             training: false,
             armed: false,
+            chaos: None,
+            tug: false,
+            queued: Vec::new(),
+            seed,
         }
+    }
+
+    /// A Chaos match against `profile` (playing as its fighter): the player is `me`. Quiz
+    /// Brawl quizzes both sides; Tug of War gives both fields their walls.
+    pub fn new_chaos(profile: Profile, seed: u64, player: &mut Game, kind: Kind, me: Side) -> Self {
+        let mut vs = Versus::new(profile, seed, player);
+        vs.setup_chaos(kind, me, Side::new(Fighter::of(&profile), Vec::new()), player);
+        // Opening Gambit: the opponent starts buried a little (a row at a time: own holes).
+        if vs.chaos.as_ref().is_some_and(|c| c.me.has(chaos::Relic::OpeningGambit)) {
+            for _ in 0..4 {
+                vs.shadow.raise_now(1);
+            }
+            vs.shadow.take_events();
+        }
+        vs
+    }
+
+    /// An online Chaos match (a Brawl, or Tug of War) against `name`.
+    pub fn new_chaos_remote(name: String, seed: u64, player: &mut Game, tug: bool, me: Side) -> Self {
+        let mut vs = Versus::new_remote(name, seed, player);
+        // Their fighter arrives with their first meter message.
+        let them = Side::new(Fighter::Deon, Vec::new());
+        vs.setup_chaos(if tug { Kind::Tug } else { Kind::Brawl }, me, them, player);
+        vs
+    }
+
+    fn setup_chaos(&mut self, kind: Kind, me: Side, them: Side, player: &mut Game) {
+        // Terrynator only quizzes through his move here (and everyone does in Quiz Brawl).
+        self.quiz = match kind {
+            Kind::Quiz(pack) => Some(Quiz::new(pack.rules(), self.seed)),
+            _ => None,
+        };
+        self.tug = kind == Kind::Tug;
+        if self.tug {
+            player.push_walls(chaos::TUG_START);
+            self.shadow.push_walls(chaos::TUG_START);
+            player.take_events();
+            self.shadow.take_events();
+        }
+        self.chaos = Some(Chaos::new(kind, me, them, self.seed));
+    }
+
+    /// The player casts their move (if their meter is full). None if it isn't ready.
+    pub fn cast(&mut self, player: &mut Game) -> Option<Move> {
+        if !self.fighting() {
+            return None;
+        }
+        let m = self.chaos.as_mut()?.cast(true)?;
+        let fighter = self.chaos.as_ref().map_or(Fighter::Deon, |c| c.me.fighter);
+        if self.online() {
+            self.outbox.push(Msg::Cast(fighter.index()));
+        }
+        self.events.push(VsEvent::Cast { mine: true, fighter });
+        self.carry_out(true, m, player);
+        Some(m)
+    }
+
+    /// Says the move isn't ready (over the player's field).
+    pub fn not_ready(&mut self) {
+        if let Some(c) = &mut self.chaos {
+            let left = (chaos::METER_FULL - c.me.meter).ceil();
+            c.toast(true, format!("NOT READY  {left:.0}% TO GO"), 0x9aa3b8);
+        }
+    }
+
+    /// Carries out a cast move. `mine`: the player cast it (else the shadow).
+    fn carry_out(&mut self, mine: bool, m: Move, player: &mut Game) {
+        let tier = self.profile.tier;
+        match m {
+            Move::Nap => {
+                let caster = if mine { &mut *player } else { &mut self.shadow };
+                caster.forgive_garbage(chaos::NAP_FORGIVE);
+            }
+            Move::Wings => {
+                let caster = if mine { &mut *player } else { &mut self.shadow };
+                caster.lift(chaos::WINGS_ROWS);
+            }
+            Move::Tidy => {
+                if self.tug {
+                    self.push(mine, chaos::TIDY_PULL, player);
+                } else {
+                    let caster = if mine { &mut *player } else { &mut self.shadow };
+                    let pending = caster.pending_garbage();
+                    caster.forgive_garbage(pending);
+                    caster.purify();
+                }
+            }
+            Move::Test => {
+                let out = Outgoing { cursed: vec![(chaos::TEST_ROWS, Curse::Ice)], ..Outgoing::default() };
+                self.deliver(mine, out, player);
+            }
+            Move::Quiz => {
+                if !mine {
+                    self.pop_quiz_player();
+                } else if !self.online() {
+                    if let Some(c) = &mut self.chaos {
+                        c.stun_bot(tier);
+                    }
+                }
+                // Online, their side opens the question when our cast arrives.
+            }
+            Move::Rush => {}
+        }
+    }
+
+    /// A question for the player now (Terrynator's Pop Quiz).
+    fn pop_quiz_player(&mut self) {
+        let quiz = self.quiz.get_or_insert_with(|| Quiz::new(chaos::pop_quiz_rules(), self.seed ^ 0x9091));
+        quiz.ask_now();
+        self.events.extend(quiz.take_events().into_iter().map(VsEvent::Quiz));
+    }
+
+    /// Tug of War: `from_me` pushes the line `lines` rows toward the other side, as far as
+    /// their own walls let them (the walls swap sides).
+    fn push(&mut self, from_me: bool, lines: u32, player: &mut Game) {
+        if from_me {
+            let t = player.pull_walls(lines);
+            if t > 0 {
+                if self.online() {
+                    self.outbox.push(Msg::Push(t));
+                } else {
+                    self.shadow.push_walls(t);
+                }
+                self.sent += t;
+                self.since_hit = 0.0;
+                self.last_hit = t;
+                self.events.push(VsEvent::Sent { lines: t });
+            }
+        } else {
+            let t = self.shadow.pull_walls(lines);
+            if t > 0 {
+                player.push_walls(t);
+                self.received += t;
+                self.since_sent = 0.0;
+                self.last_sent = t;
+                self.events.push(VsEvent::Received { lines: t });
+            }
+        }
+    }
+
+    /// What one side's clear (or move) sends, delivered: heals on the sender's field,
+    /// garbage (cursed or not) or Tug pushes to the other.
+    fn deliver(&mut self, from_me: bool, out: Outgoing, player: &mut Game) {
+        if out.element.is_some() {
+            self.events.push(VsEvent::Element { mine: from_me });
+        }
+        if out.heal > 0 {
+            let sender = if from_me { &mut *player } else { &mut self.shadow };
+            sender.heal(out.heal);
+        }
+        if self.tug {
+            let lines = out.lines();
+            if lines > 0 {
+                self.push(from_me, lines, player);
+            }
+            return;
+        }
+        let chunks = std::iter::once((out.plain, Curse::None)).chain(out.cursed.iter().copied()).filter(|c| c.0 > 0);
+        for (lines, curse) in chunks.collect::<Vec<_>>() {
+            if from_me {
+                self.sent += lines;
+                if self.online() {
+                    self.outbox.push(if curse == Curse::None { Msg::Garbage(lines) } else { Msg::Cursed { lines, curse } });
+                } else {
+                    let lines = self.chaos.as_mut().map_or(lines, |c| c.incoming(false, lines));
+                    self.shadow.receive_cursed(lines, curse);
+                }
+                self.since_hit = 0.0;
+                self.last_hit = lines;
+                self.events.push(VsEvent::Sent { lines });
+            } else {
+                self.take_hit(lines, curse, player);
+            }
+        }
+    }
+
+    /// Garbage arriving on the player's field (Chaos: through their relics and meter).
+    fn take_hit(&mut self, lines: u32, curse: Curse, player: &mut Game) {
+        let lines = self.chaos.as_mut().map_or(lines, |c| c.incoming(true, lines));
+        if lines == 0 {
+            return;
+        }
+        self.received += lines;
+        player.receive_cursed(lines, curse);
+        self.since_sent = 0.0;
+        self.last_sent = lines;
+        self.events.push(VsEvent::Received { lines });
+    }
+
+    /// The player topped out: a Phoenix revive saves them if they have one. True if it did.
+    pub fn try_revive(&mut self, player: &mut Game) -> bool {
+        let fighting = self.fighting();
+        let Some(c) = &mut self.chaos else {
+            return false;
+        };
+        if !player.game_over || c.me.revives == 0 || !fighting {
+            return false;
+        }
+        c.me.revives -= 1;
+        c.toast(true, "PHOENIX", chaos::Element::Gold.color());
+        player.revive();
+        true
     }
 
     /// The training stage: the dummy, already under `DUMMY_ROWS` of garbage.
@@ -229,12 +447,30 @@ impl Versus {
     pub fn on_remote(&mut self, msg: &Msg, player: &mut Game) {
         match msg {
             Msg::Snap(snap) => snap.apply(&mut self.shadow),
-            Msg::Garbage(lines) if self.fighting() => {
-                self.received += lines;
-                player.receive_garbage(*lines);
+            Msg::Garbage(lines) if self.fighting() => self.take_hit(*lines, Curse::None, player),
+            Msg::Cursed { lines, curse } if self.fighting() => self.take_hit(*lines, *curse, player),
+            Msg::Push(n) if self.fighting() && self.tug => {
+                player.push_walls(*n);
+                self.received += n;
                 self.since_sent = 0.0;
-                self.last_sent = *lines;
-                self.events.push(VsEvent::Received { lines: *lines });
+                self.last_sent = *n;
+                self.events.push(VsEvent::Received { lines: *n });
+            }
+            Msg::Cast(f) if self.fighting() => {
+                let fighter = Fighter::from_index(*f);
+                if let Some(c) = &mut self.chaos {
+                    c.announce(fighter);
+                }
+                self.events.push(VsEvent::Cast { mine: false, fighter });
+                if Move::of(fighter) == Move::Quiz {
+                    self.pop_quiz_player();
+                }
+            }
+            Msg::Meter { fighter, meter } => {
+                if let Some(c) = &mut self.chaos {
+                    c.them.fighter = Fighter::from_index(*fighter);
+                    c.them.meter = *meter as f32;
+                }
             }
             Msg::Ko if !self.over() => {
                 self.shadow.game_over = true;
@@ -307,12 +543,38 @@ impl Versus {
         if events.contains(&QuizEvent::Closed(Outcome::Correct)) {
             player.forgive_garbage(1);
         }
+        // Quiz Brawl: a right answer is an attack.
+        if self.chaos.as_ref().is_some_and(|c| matches!(c.kind, Kind::Quiz(_))) {
+            let hit = if events.contains(&QuizEvent::Closed(Outcome::Correct)) {
+                chaos::QUIZ_HIT
+            } else if events.contains(&QuizEvent::Closed(Outcome::Recovered)) {
+                1
+            } else {
+                0
+            };
+            if hit > 0 {
+                if let Some(c) = &mut self.chaos {
+                    c.me.charge(20.0);
+                    c.toast(true, format!("RIGHT  +{hit}"), 0x5cdb5c);
+                }
+                self.deliver(true, Outgoing { plain: hit, ..Outgoing::default() }, player);
+            }
+        }
         self.events.extend(events.into_iter().map(VsEvent::Quiz));
     }
 
     /// The player's field did something: their clears attack the shadow.
     pub fn on_player_event(&mut self, event: &Event) {
         if !self.fighting() {
+            return;
+        }
+        // Chaos: the clear goes through the elements and relics, and is sent on the next
+        // update (which has the player's field, for heals and Tug's walls).
+        if let Some(c) = &mut self.chaos {
+            if let Event::LinesCleared(clear) = event {
+                let out = c.on_clear(true, clear, sent_by(event));
+                self.queued.push(out);
+            }
             return;
         }
         // Training: every cleared line counts once armed, and nothing before.
@@ -377,6 +639,9 @@ impl Versus {
             player.raise_now(lines);
             self.events.extend(quiz.take_events().into_iter().map(VsEvent::Quiz));
         }
+        if self.chaos.is_some() {
+            self.update_chaos(dt, player);
+        }
 
         if self.online() {
             // Their field is theirs to play: only our own top out is decided here.
@@ -390,14 +655,20 @@ impl Versus {
             }
             return;
         }
-        // The dummy just stands there.
+        // The dummy just stands there (and a bot thinking over a question presses nothing).
         if !self.training {
-            self.bot.update(dt, &mut self.shadow);
+            let stunned = self.chaos.as_ref().is_some_and(|c| c.them.stun > 0.0);
+            if !stunned {
+                self.bot.update(dt, &mut self.shadow);
+            }
             self.shadow.tick(dt);
         }
         for event in self.shadow.take_events() {
             let lines = sent_by(&event);
-            if lines > 0 {
+            if let (Some(c), Event::LinesCleared(clear)) = (&mut self.chaos, &event) {
+                let out = c.on_clear(false, clear, lines);
+                self.deliver(false, out, player);
+            } else if lines > 0 {
                 self.received += lines;
                 player.receive_garbage(lines);
                 self.since_sent = 0.0;
@@ -414,6 +685,55 @@ impl Versus {
             self.phase = Phase::Over { player_won: true };
             self.events.push(VsEvent::Won);
         }
+    }
+
+    /// Chaos, each fighting frame: the player's resolved clears go out, timed moves run,
+    /// gravity follows Nap Time, and the bot thinks, quizzes and casts.
+    fn update_chaos(&mut self, dt: f32, player: &mut Game) {
+        for out in std::mem::take(&mut self.queued) {
+            self.deliver(true, out, player);
+        }
+        let online = self.online();
+        let Some(c) = &mut self.chaos else {
+            return;
+        };
+        c.update(dt);
+        player.gravity_scale = if c.me.nap > 0.0 { 0.0 } else { 1.0 };
+        if online {
+            return;
+        }
+        self.shadow.gravity_scale = if c.them.nap > 0.0 { 0.0 } else { 1.0 };
+        let tier = self.profile.tier;
+        // Quiz Brawl: the bot gets questions too; a right one attacks, a wrong one costs a line.
+        if c.bot_quiz_due(dt) {
+            c.stun_bot(tier);
+        }
+        let quiz_brawl = matches!(c.kind, Kind::Quiz(_));
+        match c.update_stun(dt) {
+            Some(true) if quiz_brawl => {
+                c.them.charge(20.0);
+                self.deliver(false, Outgoing { plain: chaos::QUIZ_HIT, ..Outgoing::default() }, player);
+            }
+            Some(false) => self.shadow.raise_now(1),
+            _ => {}
+        }
+        let Some(c) = &mut self.chaos else {
+            return;
+        };
+        let danger = crate::danger::level(&self.shadow);
+        if c.bot_wants_cast(dt, danger, self.shadow.pending_garbage()) {
+            if let Some(m) = c.cast(false) {
+                let fighter = c.them.fighter;
+                self.events.push(VsEvent::Cast { mine: false, fighter });
+                self.carry_out(false, m, player);
+            }
+        }
+    }
+
+    /// Chaos, online: what to tell the other side about our fighter and meter.
+    pub fn meter_msg(&self) -> Option<Msg> {
+        let c = self.chaos.as_ref()?;
+        Some(Msg::Meter { fighter: c.me.fighter.index(), meter: c.me.meter as u32 })
     }
 
     /// Survive stages: seconds still to last (None in a normal match).
@@ -482,6 +802,42 @@ mod tests {
         run(&mut vs, &mut player, 1.0);
         assert!(vs.player_won());
         assert_eq!(vs.survive_left(), Some(0.0));
+    }
+
+    #[test]
+    fn every_chaos_game_plays_out_against_every_fighter() {
+        use crate::chaos::{Pack, Relic};
+        for kind in [Kind::Brawl, Kind::Quiz(Pack::Mixed), Kind::Tug, Kind::Run] {
+            for f in Fighter::ALL {
+                let mut player = Game::new(7);
+                let me = Side::new(f, vec![Relic::Phoenix, Relic::OpeningGambit, Relic::Midas]);
+                let mut vs = Versus::new_chaos(f.profile(), 7, &mut player, kind, me);
+                let dt = 1.0 / 60.0;
+                let mut t = 0.0;
+                // The player only hard-drops and casts whenever charged: the match must end.
+                while !vs.over() && t < 900.0 {
+                    if vs.fighting() {
+                        player.apply(Action::HardDrop);
+                        vs.cast(&mut player);
+                        if let Some(i) = vs.quiz.as_ref().and_then(|q| q.open.as_ref()).map(|_| 0) {
+                            vs.answer(i, &mut player);
+                        }
+                    }
+                    player.tick(dt);
+                    vs.try_revive(&mut player);
+                    for e in player.take_events() {
+                        vs.on_player_event(&e);
+                    }
+                    vs.update(dt, &mut player);
+                    vs.take_events();
+                    t += dt;
+                }
+                assert!(vs.over(), "{kind:?} as {f:?} never ended");
+                if kind == Kind::Tug {
+                    assert_eq!(player.walls() + vs.shadow.walls(), 2 * crate::chaos::TUG_START, "the wall is conserved");
+                }
+            }
+        }
     }
 
     #[test]

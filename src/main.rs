@@ -7,6 +7,7 @@ mod board;
 mod danger;
 mod bot;
 mod campaign;
+mod chaos;
 #[cfg(debug_assertions)]
 mod debug;
 mod dummy_art;

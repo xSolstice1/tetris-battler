@@ -463,6 +463,27 @@ impl Fx {
                 self.shake.add((0.06 + *lines as f32 * 0.03).min(0.3));
                 self.shake.kick(-(2.0 + *lines as f32).min(8.0));
             }
+            Event::IceCracked { rows } => {
+                self.callouts.push(if rows.len() > 1 { format!("{} ICE CRACKED", rows.len()) } else { "ICE CRACKED".to_owned() }, render::hex(0x9fe8ff), 24.0);
+                self.shake.add(0.1);
+            }
+            Event::BombDefused => self.callouts.push("DEFUSED".to_owned(), render::hex(0x5cdb5c), 26.0),
+            Event::BombExploded { .. } => {
+                self.callouts.push("BOOM".to_owned(), render::hex(0xff6a3c), 40.0);
+                self.shake.add(0.7);
+                self.border = Some((render::hex(0xff6a3c), BORDER_FLASH_TIME));
+            }
+            Event::WallsMoved { delta } if *delta > 0 => {
+                self.shake.add(0.15);
+                self.shake.kick(-4.0);
+            }
+            Event::Lifted { rows } if *rows > 0 => self.border = Some((render::hex(0xf4e3a1), BORDER_FLASH_TIME)),
+            Event::Revived => {
+                self.death = None;
+                self.callouts.push("REVIVED".to_owned(), render::hex(0xffd23f), 40.0);
+                self.border = Some((render::hex(0xffd23f), BORDER_FLASH_TIME));
+            }
+            Event::VinesGrew { .. } | Event::WallsMoved { .. } | Event::Lifted { .. } => {}
             Event::HardDropped { .. }
             | Event::Moved
             | Event::Rotated

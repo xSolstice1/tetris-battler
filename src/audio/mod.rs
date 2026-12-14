@@ -368,6 +368,23 @@ impl Audio {
         }
     }
 
+    /// Chaos: a move is cast (the player's rings out; the opponent's growls).
+    pub fn cast(&self, mine: bool) {
+        if mine {
+            self.lift(0.2);
+            self.play(|b| &b.t_spin, 0.6);
+            self.play(|b| &b.level_up, 0.4);
+        } else {
+            self.play(|b| &b.monster_roar, 0.5);
+            self.play(|b| &b.t_spin, 0.35);
+        }
+    }
+
+    /// Chaos: a coloured clear set off its element.
+    pub fn element(&self) {
+        self.play(|b| &b.combo[1], 0.35);
+    }
+
     /// A refused key (hold on a no-hold stage): a dull thud.
     pub fn denied(&self) {
         self.play(|b| &b.monster_hit, 0.3);
@@ -406,6 +423,17 @@ impl Audio {
             Event::LevelUp { .. } => self.play(|b| &b.level_up, 0.5),
             Event::GameOver => self.play(|b| &b.game_over, 0.7),
             Event::GarbageIncoming { .. } => self.play(|b| &b.garbage_warn, 0.35),
+            Event::IceCracked { .. } => self.play(|b| &b.clear[0], 0.5),
+            Event::BombDefused => self.play(|b| &b.combo[3], 0.55),
+            Event::BombExploded { .. } => {
+                self.play(|b| &b.monster_hit, 0.6);
+                self.play(|b| &b.garbage_rise, 0.6);
+            }
+            Event::VinesGrew { .. } => self.play(|b| &b.shift, 0.2),
+            Event::WallsMoved { delta } if *delta > 0 => self.play(|b| &b.garbage_rise, 0.35),
+            Event::WallsMoved { .. } => self.play(|b| &b.soft_drop, 0.3),
+            Event::Lifted { .. } => self.play(|b| &b.clear[1], 0.5),
+            Event::Revived => self.play(|b| &b.perfect, 0.8),
             Event::GarbageRose { lines } => {
                 self.play(|b| &b.garbage_rise, (0.4 + *lines as f32 * 0.08).min(0.9))
             }

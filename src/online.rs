@@ -4,12 +4,12 @@
 //! Each player simulates their own field; the other side only shows it. Messages are short
 //! text lines: `kind|fields`. Pure: no networking here, so it's all testable.
 
-use crate::board::{Cell, TOTAL_ROWS, WIDTH};
+use crate::board::{Cell, Curse, TOTAL_ROWS, WIDTH};
 use crate::game::{Active, Game, NEXT_PREVIEW};
 use crate::piece::PieceKind;
 
 /// Bumped when the protocol changes, so old and new builds don't play each other.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 /// Rows sent per snapshot: the visible field plus the buffer rows drawn above it.
 const ROWS: usize = 23;
 
@@ -33,6 +33,14 @@ pub enum Msg {
     PartyStart { seed: u64, roster: Vec<(String, String)> },
     /// Party: garbage the sender sent to the player with this id.
     Hit { to: String, lines: u32 },
+    /// Chaos: cursed garbage the sender sent.
+    Cursed { lines: u32, curse: Curse },
+    /// Chaos: the sender cast their move (index into `chaos::Fighter::ALL`).
+    Cast(usize),
+    /// Chaos: the sender's fighter and meter, to show.
+    Meter { fighter: usize, meter: u32 },
+    /// Tug of War: the sender pushed the line this many rows toward us.
+    Push(u32),
 }
 
 /// What a room is for, as far as the sender knows (whoever made it knows).
@@ -41,6 +49,34 @@ pub enum RoomKind {
     Unknown,
     Duel,
     Party,
+    /// Chaos 1v1s: a Brawl, or Tug of War.
+    Chaos,
+    Tug,
+}
+
+impl RoomKind {
+    pub fn chaos(self) -> bool {
+        matches!(self, RoomKind::Chaos | RoomKind::Tug)
+    }
+}
+
+fn curse_char(c: Curse) -> char {
+    match c {
+        Curse::None => 'n',
+        Curse::Ice => 'i',
+        Curse::Bomb => 'b',
+        Curse::Vine => 'v',
+    }
+}
+
+fn char_curse(c: &str) -> Option<Curse> {
+    Some(match c {
+        "n" => Curse::None,
+        "i" => Curse::Ice,
+        "b" => Curse::Bomb,
+        "v" => Curse::Vine,
+        _ => return None,
+    })
 }
 
 /// Most players in a party room.
@@ -77,6 +113,10 @@ fn cell_char(c: Option<Cell>) -> char {
     match c {
         None => '.',
         Some(Cell::Garbage) => 'G',
+        Some(Cell::Ice) => '~',
+        Some(Cell::Bomb) => '*',
+        Some(Cell::Vine) => '%',
+        Some(Cell::Wall) => '#',
         Some(Cell::Piece(k)) => k.letter(),
     }
 }
@@ -84,6 +124,10 @@ fn cell_char(c: Option<Cell>) -> char {
 fn char_cell(c: char) -> Option<Cell> {
     match c {
         'G' => Some(Cell::Garbage),
+        '~' => Some(Cell::Ice),
+        '*' => Some(Cell::Bomb),
+        '%' => Some(Cell::Vine),
+        '#' => Some(Cell::Wall),
         _ => PieceKind::from_letter(c).map(Cell::Piece),
     }
 }
@@ -181,6 +225,8 @@ impl Msg {
                     RoomKind::Unknown => 0,
                     RoomKind::Duel => 1,
                     RoomKind::Party => 2,
+                    RoomKind::Chaos => 3,
+                    RoomKind::Tug => 4,
                 };
                 format!("hello|{}|{protocol}|{k}", clean_name(name))
             }
@@ -194,6 +240,10 @@ impl Msg {
             Msg::Garbage(n) => format!("garbage|{n}"),
             Msg::Ko => "ko".to_owned(),
             Msg::Rematch => "rematch".to_owned(),
+            Msg::Cursed { lines, curse } => format!("cursed|{lines}|{}", curse_char(*curse)),
+            Msg::Cast(f) => format!("cast|{f}"),
+            Msg::Meter { fighter, meter } => format!("meter|{fighter}|{meter}"),
+            Msg::Push(n) => format!("push|{n}"),
         }
     }
 
@@ -209,6 +259,8 @@ impl Msg {
                 room: match *k {
                     "1" => RoomKind::Duel,
                     "2" => RoomKind::Party,
+                    "3" => RoomKind::Chaos,
+                    "4" => RoomKind::Tug,
                     _ => RoomKind::Unknown,
                 },
             },
@@ -224,6 +276,10 @@ impl Msg {
             ["snap", rest @ ..] => Msg::Snap(Snapshot::decode(rest)?),
             // A single clear can't send more than a perfect clear quad with a big combo.
             ["garbage", n] => Msg::Garbage(n.parse::<u32>().ok()?.min(30)),
+            ["cursed", n, c] => Msg::Cursed { lines: n.parse::<u32>().ok()?.min(30), curse: char_curse(c)? },
+            ["cast", f] => Msg::Cast(f.parse::<usize>().ok().filter(|&f| f < crate::chaos::Fighter::ALL.len())?),
+            ["meter", f, m] => Msg::Meter { fighter: f.parse::<usize>().ok().filter(|&f| f < crate::chaos::Fighter::ALL.len())?, meter: m.parse::<u32>().ok()?.min(100) },
+            ["push", n] => Msg::Push(n.parse::<u32>().ok()?.min(crate::chaos::TUG_MAX)),
             ["ko"] => Msg::Ko,
             ["rematch"] => Msg::Rematch,
             _ => return None,
@@ -273,6 +329,13 @@ mod tests {
             Msg::Garbage(4),
             Msg::Ko,
             Msg::Rematch,
+            Msg::Hello { name: "Tug".into(), protocol: PROTOCOL, room: RoomKind::Tug },
+            Msg::Hello { name: "Chaos".into(), protocol: PROTOCOL, room: RoomKind::Chaos },
+            Msg::Cursed { lines: 3, curse: Curse::Ice },
+            Msg::Cursed { lines: 1, curse: Curse::Bomb },
+            Msg::Cast(4),
+            Msg::Meter { fighter: 2, meter: 75 },
+            Msg::Push(3),
         ] {
             assert_eq!(Msg::decode(&m.encode()), Some(m.clone()), "{}", m.encode());
         }
@@ -303,6 +366,8 @@ mod tests {
             assert_eq!(Msg::decode(bad), None, "{bad}");
         }
         assert_eq!(Msg::decode("garbage|9999"), Some(Msg::Garbage(30)));
+        assert_eq!(Msg::decode("cast|99"), None, "no such fighter");
+        assert_eq!(Msg::decode("cursed|2|x"), None, "no such curse");
         assert_eq!(Msg::decode("pstart|5|solo:me"), None, "a party needs two");
         assert_eq!(Msg::decode("hello|old|1"), Some(Msg::Hello { name: "old".into(), protocol: 1, room: RoomKind::Unknown }));
         let names = Msg::Hello { name: "a|b;c:d".into(), protocol: 2, room: RoomKind::Duel };

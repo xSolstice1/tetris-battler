@@ -1,7 +1,7 @@
 //! Player progression: XP and level from play, a record per shadow, and the skin
 //! unlocks they earn. Pure logic (no drawing, no storage; see `save` for that).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::skins::{Item, Skin, Unlock};
 
@@ -48,6 +48,8 @@ pub enum RunKind {
     Online { won: bool },
     /// A party free-for-all: where we finished out of how many.
     Party { place: u32, players: u32 },
+    /// A Chaos match (offline or online) against a shadow of `tier`.
+    Chaos { won: bool, tier: u32 },
 }
 
 /// The numbers of a finished run that progression cares about.
@@ -94,6 +96,12 @@ pub struct Progress {
     pub settings: crate::settings::Settings,
     /// Campaign stars per stage id (0-3; a stage with none isn't cleared).
     pub campaign: BTreeMap<String, u8>,
+    /// Chaos: the fighter picked (id), the fighters whose shadows have been beaten in
+    /// Chaos, the most Run floors cleared, and how many Runs were started.
+    pub chaos_fighter: String,
+    pub chaos_beaten: BTreeSet<String>,
+    pub chaos_best: u32,
+    pub chaos_runs: u32,
 }
 
 /// XP a run is worth, before any first-win bonus.
@@ -109,6 +117,8 @@ fn run_xp(run: &Run) -> u32 {
         RunKind::Shadow { won: false, .. } => 10,
         RunKind::Online { won: true } => 120,
         RunKind::Online { won: false } => 20,
+        RunKind::Chaos { won: true, tier } => 60 + 30 * tier,
+        RunKind::Chaos { won: false, .. } => 10,
         // 150 for the win, down to 20 for last, by how many we outlasted.
         RunKind::Party { place, players } => {
             let beaten = players.saturating_sub(place.max(1)) as f32 / players.saturating_sub(1).max(1) as f32;
@@ -149,6 +159,17 @@ impl Progress {
     /// A shadow can be fought: it has no lock, or the shadow before it has been beaten.
     pub fn shadow_unlocked(&self, p: &crate::bot::Profile) -> bool {
         p.unlock.is_none_or(|key| self.record(key).wins > 0)
+    }
+
+    /// Chaos: a fighter can be played if they're a starter, or their shadow has been
+    /// beaten (in Chaos, or anywhere else).
+    pub fn fighter_unlocked(&self, f: crate::chaos::Fighter) -> bool {
+        f.starter() || self.chaos_beaten.contains(f.id()) || self.record(f.id()).wins > 0
+    }
+
+    /// Chaos: the fighter last picked (if still open), else the first.
+    pub fn chaos_fighter(&self) -> crate::chaos::Fighter {
+        crate::chaos::Fighter::from_id(&self.chaos_fighter).filter(|&f| self.fighter_unlocked(f)).unwrap_or(crate::chaos::Fighter::Jianjie)
     }
 
     /// Stars earned on campaign stage `i` (0 if never cleared).
@@ -215,6 +236,10 @@ impl Progress {
             skin: lead.skin,
             settings: lead.settings.clone(),
             campaign,
+            chaos_fighter: lead.chaos_fighter.clone(),
+            chaos_beaten: self.chaos_beaten.union(&other.chaos_beaten).cloned().collect(),
+            chaos_best: self.chaos_best.max(other.chaos_best),
+            chaos_runs: self.chaos_runs.max(other.chaos_runs),
         };
         merged.sanitize();
         merged
@@ -268,7 +293,7 @@ impl Progress {
                 }
             }
             // Online results only earn XP (no per-player records yet).
-            RunKind::Online { .. } | RunKind::Party { .. } => {}
+            RunKind::Online { .. } | RunKind::Party { .. } | RunKind::Chaos { .. } => {}
             RunKind::Shadow { won, time, .. } => {
                 let key = shadow_key.unwrap_or("unknown").to_owned();
                 let r = self.records.entry(key).or_default();
@@ -336,6 +361,27 @@ mod tests {
         assert!(!p.shadow_unlocked(nightmare), "a loss doesn't open it");
         p.finish(&run(RunKind::Shadow { shadow: terry, won: true, time: 90.0 }), Some("terrynator"));
         assert!(p.shadow_unlocked(nightmare));
+    }
+
+    #[test]
+    fn chaos_fighters_open_by_beating_their_shadow() {
+        use crate::chaos::Fighter;
+        let mut p = Progress::default();
+        assert!(p.fighter_unlocked(Fighter::Jianjie) && p.fighter_unlocked(Fighter::Zhuang));
+        assert!(!p.fighter_unlocked(Fighter::Deon));
+        p.chaos_fighter = "deon".to_owned();
+        assert_eq!(p.chaos_fighter(), Fighter::Jianjie, "a locked pick falls back");
+        p.chaos_beaten.insert("deon".to_owned());
+        assert!(p.fighter_unlocked(Fighter::Deon));
+        assert_eq!(p.chaos_fighter(), Fighter::Deon);
+        // A shadow win anywhere counts too.
+        p.records.insert("terrynator".to_owned(), ShadowRecord { wins: 1, ..Default::default() });
+        assert!(p.fighter_unlocked(Fighter::Terry));
+        let merged = Progress::default().merge(&p);
+        assert!(merged.chaos_beaten.contains("deon"));
+        let win = p.finish(&run(RunKind::Chaos { won: true, tier: 2 }), None);
+        let loss = p.finish(&run(RunKind::Chaos { won: false, tier: 2 }), None);
+        assert!(win.xp > loss.xp);
     }
 
     #[test]

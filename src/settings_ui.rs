@@ -34,7 +34,7 @@ pub const TABS: [&str; 4] = ["GAMEPLAY", "VIDEO", "AUDIO", "CONTROLS"];
 const GAMEPLAY: [Row; 5] = [Row::Das, Row::Arr, Row::Soft, Row::Ghost, Row::Danger];
 const VIDEO: [Row; 8] = [Row::Preset, Row::Flight, Row::Collapse, Row::Glide, Row::Shake, Row::Clears, Row::Scene, Row::Fullscreen];
 const AUDIO: [Row; 5] = [Row::Master, Row::Sfx, Row::Music, Row::Heartbeat, Row::Mute];
-const CONTROLS: [Row; 8] = [
+const CONTROLS: [Row; 9] = [
     Row::Key(Bind::Left),
     Row::Key(Bind::Right),
     Row::Key(Bind::SoftDrop),
@@ -42,6 +42,7 @@ const CONTROLS: [Row; 8] = [
     Row::Key(Bind::RotateCw),
     Row::Key(Bind::RotateCcw),
     Row::Key(Bind::Hold),
+    Row::Key(Bind::Ability),
     Row::ResetKeys,
 ];
 

@@ -17,10 +17,12 @@ pub enum Bind {
     RotateCw,
     RotateCcw,
     Hold,
+    /// Chaos: cast your fighter's move.
+    Ability,
 }
 
 impl Bind {
-    pub const ALL: [Bind; 7] = [Bind::Left, Bind::Right, Bind::SoftDrop, Bind::HardDrop, Bind::RotateCw, Bind::RotateCcw, Bind::Hold];
+    pub const ALL: [Bind; 8] = [Bind::Left, Bind::Right, Bind::SoftDrop, Bind::HardDrop, Bind::RotateCw, Bind::RotateCcw, Bind::Hold, Bind::Ability];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -31,6 +33,7 @@ impl Bind {
             Bind::RotateCw => "rotate_cw",
             Bind::RotateCcw => "rotate_ccw",
             Bind::Hold => "hold",
+            Bind::Ability => "ability",
         }
     }
 
@@ -43,6 +46,7 @@ impl Bind {
             Bind::RotateCw => "Rotate clockwise",
             Bind::RotateCcw => "Rotate counter-clockwise",
             Bind::Hold => "Hold",
+            Bind::Ability => "Chaos move",
         }
     }
 
@@ -56,6 +60,7 @@ impl Bind {
             Bind::RotateCw => [Some(Up), Some(X)],
             Bind::RotateCcw => [Some(Z), Some(LeftControl)],
             Bind::Hold => [Some(C), Some(LeftShift)],
+            Bind::Ability => [Some(V), None],
         }
     }
 }
@@ -107,7 +112,7 @@ fn parse_key(s: &str) -> Option<KeyCode> {
 /// Two keys per action.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keys {
-    pub slots: [[Option<KeyCode>; 2]; 7],
+    pub slots: [[Option<KeyCode>; 2]; 8],
 }
 
 impl Default for Keys {

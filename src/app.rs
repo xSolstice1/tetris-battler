@@ -10,6 +10,7 @@ use crate::audio::{Audio, Mood, Track};
 use crate::battle::{Battle, BattleEvent};
 use crate::bot::SHADOWS;
 use crate::campaign::{self, STAGES, Twist};
+use crate::chaos::{self, Fighter, Side};
 use crate::online::{Msg, PARTY_MAX, PROTOCOL, RoomKind, Snapshot};
 use crate::versus::{Versus, VsEvent};
 use crate::fx::{Effects, Fx};
@@ -30,6 +31,8 @@ pub enum Mode {
     Shadow,
     /// A 1v1 against another player, through a room (see `online.rs`).
     Online,
+    /// Block Brawl: Chaos, offline (a Brawl, Quiz Brawl, Tug of War or a Run floor).
+    Chaos,
 }
 
 impl Mode {
@@ -51,6 +54,10 @@ impl Mode {
                 title: "SHADOW 1V1",
                 blurb: "Pick a shadow and play a true 1v1: same pieces, garbage both ways.",
             },
+            Mode::Chaos => MenuItem {
+                title: "BLOCK BRAWL: CHAOS",
+                blurb: "Play as a fighter with a move. Coloured clears, cursed garbage, relic runs, quiz brawls and tug of war.",
+            },
         }
     }
 }
@@ -61,6 +68,8 @@ enum Entry {
     Play(Mode),
     /// The campaign's stage map.
     Campaign,
+    /// Block Brawl: Chaos (its own hub).
+    Chaos,
     Skins,
     /// The leaderboards (and the account card).
     Ranks,
@@ -70,12 +79,13 @@ enum Entry {
     Settings,
 }
 
-const MENU: [Entry; 7] = [Entry::Campaign, Entry::Play(Mode::Classic), Entry::Play(Mode::Battler), Entry::Play(Mode::Shadow), Entry::Play(Mode::Online), Entry::Skins, Entry::Ranks];
+const MENU: [Entry; 8] = [Entry::Campaign, Entry::Chaos, Entry::Play(Mode::Classic), Entry::Play(Mode::Battler), Entry::Play(Mode::Shadow), Entry::Play(Mode::Online), Entry::Skins, Entry::Ranks];
 
 impl Entry {
     fn menu_item(self) -> MenuItem {
         match self {
             Entry::Play(mode) => mode.menu_item(),
+            Entry::Chaos => Mode::Chaos.menu_item(),
             Entry::Campaign => MenuItem {
                 title: "CAMPAIGN",
                 blurb: "Climb the ladder of shadows, then face their nightmares. Three stars a stage.",
@@ -152,6 +162,12 @@ struct Session {
     first_clear: bool,
     /// The training stage's lessons.
     tutorial: Option<crate::tutorial::Tutorial>,
+    /// Chaos: which game, and the player's side as it started (for a rematch). `shadow`
+    /// is then the opponent fighter's index.
+    chaos_kind: Option<chaos::Kind>,
+    chaos_side: Option<Side>,
+    /// Online: what the room is for (a rematch is the same kind).
+    room_kind: RoomKind,
 }
 
 /// How long the hold panel flashes "DENIED" after a refused hold.
@@ -197,6 +213,9 @@ impl Session {
             stars: None,
             first_clear: false,
             tutorial: None,
+            chaos_kind: None,
+            chaos_side: None,
+            room_kind: RoomKind::Duel,
         }
     }
 
@@ -235,12 +254,33 @@ impl Session {
         s
     }
 
+    /// A Chaos match against `opponent` (index `shadow`, for a rematch), the player as `me`.
+    fn new_chaos(kind: chaos::Kind, opponent: crate::bot::Profile, shadow: usize, me: Side, opts: &Settings) -> Self {
+        let mut s = Session::new(Mode::Classic, opts, 0);
+        let seed = new_seed();
+        s.game = Game::new(seed);
+        let vs = Versus::new_chaos(opponent, seed, &mut s.game, kind, me.clone());
+        s.scene.set_theme(Theme::shadow(&vs.profile));
+        s.versus = Some(vs);
+        s.mode = Mode::Chaos;
+        s.shadow = shadow;
+        s.chaos_kind = Some(kind);
+        s.chaos_side = Some(me);
+        s
+    }
+
     /// The same match again (a stage keeps its twist).
     fn again(&self, opts: &Settings) -> Self {
-        match self.stage {
-            Some(i) => Session::new_stage(i, opts),
-            None => Session::new(self.mode, opts, self.shadow),
+        match (self.stage, self.chaos_kind, &self.chaos_side) {
+            (Some(i), _, _) => Session::new_stage(i, opts),
+            (None, Some(kind), Some(me)) => Session::new_chaos(kind, Fighter::from_index(self.shadow).profile(), self.shadow, me.clone(), opts),
+            _ => Session::new(self.mode, opts, self.shadow),
         }
+    }
+
+    /// A Chaos Run floor (no rematch: the run moves on).
+    fn chaos_run(&self) -> bool {
+        self.chaos_kind == Some(chaos::Kind::Run)
     }
 
     /// Campaign: how the match went, for its stars.
@@ -262,17 +302,22 @@ impl Session {
         let mut game = Game::new(seed);
         let versus = Versus::new_party(&me, roster, seed, &mut game);
         let names = roster.iter().filter(|(id, _)| *id != me).cloned().collect();
-        Session { versus: Some(versus), me, my_name, names, ..Session::new_online(seed, String::new(), room, opts) }
+        Session { versus: Some(versus), me, my_name, names, room_kind: RoomKind::Party, ..Session::new_online(seed, String::new(), room, RoomKind::Duel, Fighter::Jianjie, opts) }
     }
 
     fn party(&self) -> bool {
         self.versus.as_ref().is_some_and(|v| v.party.is_some())
     }
 
-    /// An online match in `room` against `opponent`, both fields from `seed`.
-    fn new_online(seed: u64, opponent: String, room: String, opts: &Settings) -> Self {
+    /// An online match in `room` against `opponent`, both fields from `seed`. A Chaos room
+    /// (a Brawl or Tug of War) plays as `fighter`.
+    fn new_online(seed: u64, opponent: String, room: String, kind: RoomKind, fighter: Fighter, opts: &Settings) -> Self {
         let mut game = Game::new(seed);
-        let versus = Versus::new_remote(opponent, seed, &mut game);
+        let versus = if kind.chaos() {
+            Versus::new_chaos_remote(opponent, seed, &mut game, kind == RoomKind::Tug, Side::new(fighter, Vec::new()))
+        } else {
+            Versus::new_remote(opponent, seed, &mut game)
+        };
         Session {
             mode: Mode::Online,
             game,
@@ -302,6 +347,9 @@ impl Session {
             stars: None,
             first_clear: false,
             tutorial: None,
+            chaos_kind: None,
+            chaos_side: None,
+            room_kind: kind,
         }
     }
 
@@ -363,6 +411,10 @@ impl Session {
         let due = (self.net_dirty && self.snap_timer <= gap) || self.snap_timer <= 0.0;
         if due && !(party && self.game.game_over && !self.net_dirty) {
             crate::net::send(&Msg::Snap(Snapshot::of(&self.game)).encode());
+            // Chaos: our fighter and meter ride along.
+            if let Some(m) = self.versus.as_ref().and_then(Versus::meter_msg) {
+                crate::net::send(&m.encode());
+            }
             self.net_dirty = false;
             self.snap_timer = beat;
         }
@@ -378,6 +430,7 @@ impl Session {
                 RunKind::Party { place: p.0, players: p.1 }
             }
             (_, Some(vs)) if vs.online() => RunKind::Online { won: vs.player_won() },
+            (_, Some(vs)) if vs.chaos.is_some() => RunKind::Chaos { won: vs.player_won(), tier: vs.profile.tier },
             (_, Some(vs)) => RunKind::Shadow { shadow: self.shadow, won: vs.player_won(), time: vs.time },
             _ => RunKind::Classic { score: self.game.score },
         };
@@ -459,10 +512,23 @@ impl Session {
                 }
                 self.game.apply(if inverted { crate::quiz::invert(action) } else { action });
             }
+            // Chaos: the move key casts (or says it isn't charged yet).
+            if self.input.ability_pressed() {
+                if let Some(vs) = self.versus.as_mut().filter(|v| v.chaos.is_some()) {
+                    if vs.cast(&mut self.game).is_none() {
+                        vs.not_ready();
+                        audio.denied();
+                    }
+                }
+            }
             self.game.stats.key_presses = self.input.presses();
             self.game.tick(dt);
         } else if std::mem::take(&mut self.quiz_cursor) {
             set_mouse_cursor(CursorIcon::Default);
+        }
+        // Chaos: a Phoenix relic catches a top-out before it counts.
+        if let Some(vs) = &mut self.versus {
+            vs.try_revive(&mut self.game);
         }
         for event in self.game.take_events() {
             if let Some(battle) = &mut self.battle {
@@ -493,6 +559,8 @@ impl Session {
                 match event {
                     VsEvent::Won => audio.handle_battle(&BattleEvent::Defeated { tier: 0 }),
                     VsEvent::Quiz(e) => audio.quiz(&e),
+                    VsEvent::Cast { mine, .. } => audio.cast(mine),
+                    VsEvent::Element { .. } => audio.element(),
                     // Topping out already played the field's own sting.
                     VsEvent::Lost | VsEvent::Go | VsEvent::Sent { .. } | VsEvent::Received { .. } => {}
                 }
@@ -547,15 +615,46 @@ enum Screen {
     Online(Lobby),
     /// The leaderboards: which board (index into `account::Mode::ALL`).
     Ranks { tab: usize },
+    /// Block Brawl: Chaos's hub: the focused option, and Quiz Brawl's question pack.
+    Chaos { selected: usize, pack: usize },
+    /// Chaos: choosing your fighter (the focused one).
+    Fighters { selected: usize },
+    /// Chaos: choosing who to fight in `kind` (index into `chaos::Fighter::ALL`).
+    ChaosPick { kind: chaos::Kind, selected: usize },
+    /// Chaos: the Run's ladder (the run is `App::run`).
+    RunMap,
+    /// Chaos: a won Run floor's relic pick (index into the run's choices).
+    Relics { selected: usize },
+}
+
+/// The Chaos hub's options, in order.
+pub const CHAOS_HUB: [(&str, &str); 6] = [
+    ("BRAWL", "A 1v1 against a shadow, both of you with moves."),
+    ("RUN", "Climb 9 floors of shadows. Pick a relic after every win; one loss ends it."),
+    ("QUIZ BRAWL", "Questions keep coming: right answers attack. Left / Right for the pack."),
+    ("TUG OF WAR", "A wall between you: every line you send pushes it into their field."),
+    ("ONLINE", "A Chaos brawl or tug of war with a friend, by room code."),
+    ("FIGHTERS", "Who you play as, and their move."),
+];
+
+/// The hub option a Chaos game is under.
+fn hub_index(kind: chaos::Kind) -> usize {
+    match kind {
+        chaos::Kind::Brawl => 0,
+        chaos::Kind::Run => 1,
+        chaos::Kind::Quiz(_) => 2,
+        chaos::Kind::Tug => 3,
+    }
 }
 
 /// The online lobby's steps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lobby {
-    /// Create a 1v1 room, create a party, or join one (focused option).
-    Choose { focus: usize },
+    /// Create a 1v1 room, create a party, or join one (focused option). From the Chaos
+    /// hub (`chaos`): a Chaos brawl room, a tug of war room, or join one.
+    Choose { focus: usize, chaos: bool },
     /// Typing a friend's room code.
-    Typing { code: String },
+    Typing { code: String, chaos: bool },
     /// In a room: what it's for (known to whoever made it; guests learn it from hellos),
     /// everyone else there whose name we know (id, name), and anything wrong.
     /// `here` is who's present right now (a name can arrive before its presence does).
@@ -609,6 +708,8 @@ pub struct App {
     last_score: Option<Result<bool, String>>,
     /// Ranks screen element under the mouse.
     ranks_hover: Option<render::RanksHit>,
+    /// Chaos: the Run in progress (kept while browsing the hub).
+    run: Option<chaos::Run>,
 }
 
 impl App {
@@ -631,6 +732,7 @@ impl App {
             boards: [None, None],
             last_score: None,
             ranks_hover: None,
+            run: None,
         }
     }
 
@@ -685,6 +787,31 @@ impl App {
         // (Online matches only earn XP; they keep no per-opponent record.)
         let run = s.run();
         s.reward = Some(self.progress.finish(&run, key));
+        // Chaos: beating a fighter's shadow opens that fighter; a Run floor moves the run on.
+        if let (Some(vs), Mode::Chaos) = (s.versus.as_ref(), s.mode) {
+            let won = vs.player_won();
+            if won {
+                let beat = Fighter::of(&vs.profile);
+                let before = self.progress.fighter_unlocked(beat);
+                self.progress.chaos_beaten.insert(beat.id().to_owned());
+                if !before && self.progress.fighter_unlocked(beat) {
+                    if let Some(r) = &mut s.reward {
+                        r.records.push("NEW FIGHTER");
+                    }
+                }
+            }
+            if let (true, Some(run)) = (s.chaos_run(), &mut self.run) {
+                let phoenix_spent = vs.chaos.as_ref().is_some_and(|c| c.me.has(chaos::Relic::Phoenix) && c.me.revives == 0);
+                run.revived |= phoenix_spent;
+                if won {
+                    run.floor += 1;
+                    self.progress.chaos_best = self.progress.chaos_best.max(run.floor as u32);
+                    run.over = run.won_all();
+                } else {
+                    run.over = true;
+                }
+            }
+        }
         if let (Some(i), Some(m)) = (s.stage, s.campaign_match()) {
             let stars = campaign::stars(&STAGES[i], &m);
             s.first_clear = self.progress.book_stars(i, campaign::count(stars));
@@ -740,7 +867,9 @@ impl App {
             Screen::Select { selected } => Some(Track::shadow(SHADOWS[selected].tier)),
             Screen::Campaign { selected } => Some(Track::shadow(STAGES[selected].profile().tier)),
             Screen::Story { stage, outro: false, .. } => Some(Track::shadow(STAGES[stage].profile().tier)),
+            Screen::ChaosPick { selected, .. } => Some(Track::shadow(Fighter::from_index(selected).profile().tier)),
             Screen::Story { .. } | Screen::Credits { .. } | Screen::Play(_) | Screen::Skins { .. } | Screen::Settings { .. } | Screen::Online(_) | Screen::Ranks { .. } => None,
+            Screen::Chaos { .. } | Screen::Fighters { .. } | Screen::RunMap | Screen::Relics { .. } => None,
         };
         if let Some(track) = next {
             self.audio.prefetch_music(track);
@@ -758,6 +887,7 @@ impl App {
             Mode::Battler => Track::Battler,
             Mode::Shadow => Track::shadow(s.versus.as_ref().map_or(0, |vs| vs.profile.tier)),
             Mode::Online => Track::shadow(5),
+            Mode::Chaos => Track::shadow(s.versus.as_ref().map_or(0, |vs| vs.profile.tier)),
         };
         Mood::play(track, &s.game, s.battle.as_ref(), s.versus.as_ref(), s.paused)
     }
@@ -879,6 +1009,9 @@ impl App {
             Screen::Settings { .. } => self.settings_update(),
             Screen::Play(session) if session.room.is_some() => {
                 let room = session.room.clone().unwrap_or_default();
+                let room_kind = session.room_kind;
+                let fighter = self.progress.chaos_fighter();
+                let leave_to = if room_kind.chaos() { Screen::Chaos { selected: 4, pack: 0 } } else { Screen::Menu { selected: menu_index(Entry::Play(Mode::Online)) } };
                 session.update(dt, &self.audio, &self.progress.settings);
                 session.sync(dt);
                 self.book_run();
@@ -918,18 +1051,18 @@ impl App {
                     }
                     if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
                         crate::net::leave();
-                        return Some(Screen::Menu { selected: menu_index(Entry::Play(Mode::Online)) });
+                        return Some(leave_to);
                     }
                     let name = session.versus.as_ref().map(|v| v.name().to_owned()).unwrap_or_default();
                     if session.rematch_me && session.rematch_them && crate::net::is_host() {
                         let seed = new_seed();
                         crate::net::send(&Msg::Start { seed }.encode());
-                        return Some(Screen::Play(Box::new(Session::new_online(seed, name, room, &self.progress.settings))));
+                        return Some(Screen::Play(Box::new(Session::new_online(seed, name, room, room_kind, fighter, &self.progress.settings))));
                     }
                     // The guest starts when the host's start arrives.
                     if session.rematch_me && !crate::net::is_host() {
                         if let Some(seed) = session.next_start.take() {
-                            return Some(Screen::Play(Box::new(Session::new_online(seed, name, room, &self.progress.settings))));
+                            return Some(Screen::Play(Box::new(Session::new_online(seed, name, room, room_kind, fighter, &self.progress.settings))));
                         }
                     }
                 }
@@ -937,11 +1070,32 @@ impl App {
             }
             Screen::Online(_) => self.online_update(dt),
             Screen::Ranks { .. } => self.ranks_update(),
+            Screen::Chaos { .. } => self.chaos_update(),
+            Screen::Fighters { .. } => self.fighters_update(),
+            Screen::ChaosPick { .. } => self.chaos_pick_update(),
+            Screen::RunMap => self.run_map_update(),
+            Screen::Relics { .. } => self.relics_update(),
             Screen::Play(session) => {
-                let to_menu = match session.stage {
-                    Some(i) => Screen::Campaign { selected: i },
-                    None => Screen::Menu { selected: menu_index(Entry::Play(session.mode)) },
+                let to_menu = match (session.stage, session.chaos_kind) {
+                    (Some(i), _) => Screen::Campaign { selected: i },
+                    (None, Some(chaos::Kind::Run)) => Screen::RunMap,
+                    (None, Some(kind)) => Screen::ChaosPick { kind, selected: session.shadow },
+                    (None, None) => Screen::Menu { selected: menu_index(Entry::Play(session.mode)) },
                 };
+                // A Run floor ends: won, Enter picks a relic (unless that was the top);
+                // either way the ladder is next.
+                if session.over() && session.chaos_run() && session.reward.is_some() {
+                    let won = session.versus.as_ref().is_some_and(Versus::player_won);
+                    let more = self.run.as_ref().is_some_and(|r| !r.over);
+                    if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+                        return Some(if won && more { Screen::Relics { selected: 1 } } else { Screen::RunMap });
+                    }
+                    if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+                        return Some(Screen::RunMap);
+                    }
+                    session.update(dt, &self.audio, &self.progress.settings);
+                    return None;
+                }
                 // A campaign match ends: won, Enter goes on (the stage's outro on its first
                 // clear, else the map at the next stage); lost, Enter tries again. R always
                 // replays it; Esc goes to the map.
@@ -993,6 +1147,7 @@ impl App {
     fn open(&self, entry: Entry) -> Screen {
         match entry {
             Entry::Play(mode) => self.start(mode, 0),
+            Entry::Chaos => Screen::Chaos { selected: 0, pack: 0 },
             // On the first stage not yet cleared.
             // (Someone who has played skips past the optional tutorial.)
             Entry::Campaign => {
@@ -1124,7 +1279,7 @@ impl App {
         if mode == Mode::Shadow {
             Screen::Select { selected: shadow }
         } else if mode == Mode::Online {
-            Screen::Online(Lobby::Choose { focus: 0 })
+            Screen::Online(Lobby::Choose { focus: 0, chaos: false })
         } else {
             Screen::Play(Box::new(Session::new(mode, &self.progress.settings, 0)))
         }
@@ -1242,9 +1397,14 @@ impl App {
         let Screen::Online(lobby) = &mut self.screen else {
             return None;
         };
-        let back = Screen::Menu { selected: menu_index(Entry::Play(Mode::Online)) };
+        let chaos_lobby = match lobby {
+            Lobby::Choose { chaos, .. } | Lobby::Typing { chaos, .. } => *chaos,
+            Lobby::Room { kind, .. } => kind.chaos(),
+        };
+        let back = if chaos_lobby { Screen::Chaos { selected: 4, pack: 0 } } else { Screen::Menu { selected: menu_index(Entry::Play(Mode::Online)) } };
         match lobby {
-            Lobby::Choose { focus } => {
+            Lobby::Choose { focus, chaos } => {
+                let chaos = *chaos;
                 if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) {
                     *focus = (*focus + 1) % 3;
                 }
@@ -1264,15 +1424,17 @@ impl App {
                     crate::net::join(&code);
                     Lobby::Room { code, kind, names: Vec::new(), here: Vec::new(), hello_in: 0.0, problem: None }
                 };
-                match pick {
-                    Some(0) => *lobby = room(RoomKind::Duel),
-                    Some(1) => *lobby = room(RoomKind::Party),
-                    Some(_) => *lobby = Lobby::Typing { code: String::new() },
-                    None => {}
+                match (pick, chaos) {
+                    (Some(0), false) => *lobby = room(RoomKind::Duel),
+                    (Some(1), false) => *lobby = room(RoomKind::Party),
+                    (Some(0), true) => *lobby = room(RoomKind::Chaos),
+                    (Some(1), true) => *lobby = room(RoomKind::Tug),
+                    (Some(_), _) => *lobby = Lobby::Typing { code: String::new(), chaos },
+                    (None, _) => {}
                 }
                 None
             }
-            Lobby::Typing { code } => {
+            Lobby::Typing { code, chaos } => {
                 while let Some(ch) = get_char_pressed() {
                     *code = crate::online::clean_code(&format!("{code}{ch}"));
                 }
@@ -1280,7 +1442,7 @@ impl App {
                     code.pop();
                 }
                 if is_key_pressed(KeyCode::Escape) {
-                    *lobby = Lobby::Choose { focus: 2 };
+                    *lobby = Lobby::Choose { focus: 2, chaos: *chaos };
                 } else if is_key_pressed(KeyCode::Enter) && code.len() == 4 {
                     let code = code.clone();
                     crate::net::join(&code);
@@ -1304,7 +1466,7 @@ impl App {
                 present.clone_from(&here);
                 let seat = here.iter().position(|id| *id == me).unwrap_or(0);
                 match *kind {
-                    RoomKind::Duel if here.len() > 2 && seat >= 2 => *problem = Some("That room is full. Esc and make a new one."),
+                    RoomKind::Duel | RoomKind::Chaos | RoomKind::Tug if here.len() > 2 && seat >= 2 => *problem = Some("That room is full. Esc and make a new one."),
                     RoomKind::Party if here.len() > PARTY_MAX && seat >= PARTY_MAX => *problem = Some("That party is full (10 players). Esc and try another."),
                     _ => {}
                 }
@@ -1364,19 +1526,217 @@ impl App {
                         }
                         None
                     }
-                    RoomKind::Duel => {
+                    k @ (RoomKind::Duel | RoomKind::Chaos | RoomKind::Tug) => {
                         let name = names.first()?.1.clone();
+                        let fighter = self.progress.chaos_fighter();
                         if crate::net::is_host() {
                             let seed = new_seed();
                             crate::net::send(&Msg::Start { seed }.encode());
-                            return Some(Screen::Play(Box::new(Session::new_online(seed, name, room, opts))));
+                            return Some(Screen::Play(Box::new(Session::new_online(seed, name, room, k, fighter, opts))));
                         }
                         let seed = start?;
-                        Some(Screen::Play(Box::new(Session::new_online(seed, name, room, opts))))
+                        Some(Screen::Play(Box::new(Session::new_online(seed, name, room, k, fighter, opts))))
                     }
                 }
             }
         }
+    }
+
+    /// Mouse over a list: hovering focuses (only when it moved), and whether it clicked.
+    fn list_mouse(&mut self, hit: Option<MenuHit>) -> (Option<usize>, bool) {
+        let mouse = Vec2::from(mouse_position());
+        let moved = mouse != self.last_mouse;
+        self.last_mouse = mouse;
+        self.hover = hit;
+        set_mouse_cursor(if hit.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+        let at = match hit {
+            Some(MenuHit::Item(i)) => Some(i),
+            _ => None,
+        };
+        (at.filter(|_| moved), at.is_some() && is_mouse_button_pressed(MouseButton::Left))
+    }
+
+    /// The Chaos hub: Up / Down (or mouse) to choose, Left / Right the quiz pack, Enter to
+    /// go, Esc back to the menu.
+    fn chaos_update(&mut self) -> Option<Screen> {
+        let hit = render::chaos_hub_hit(Vec2::from(mouse_position()));
+        let (hovered, clicked) = self.list_mouse(hit);
+        let Screen::Chaos { selected, pack } = &mut self.screen else {
+            return None;
+        };
+        let count = CHAOS_HUB.len();
+        if let Some(i) = hovered {
+            *selected = i;
+        }
+        if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) {
+            *selected = (*selected + 1) % count;
+        }
+        if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::W) {
+            *selected = (*selected + count - 1) % count;
+        }
+        let packs = chaos::Pack::ALL.len();
+        if *selected == 2 && (is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::D)) {
+            *pack = (*pack + 1) % packs;
+        }
+        if *selected == 2 && (is_key_pressed(KeyCode::Left) || is_key_pressed(KeyCode::A)) {
+            *pack = (*pack + packs - 1) % packs;
+        }
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::Menu { selected: menu_index(Entry::Chaos) });
+        }
+        if !(clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)) {
+            return None;
+        }
+        set_mouse_cursor(CursorIcon::Default);
+        let (sel, pack) = (*selected, chaos::Pack::ALL[*pack]);
+        Some(match sel {
+            0 => Screen::ChaosPick { kind: chaos::Kind::Brawl, selected: 0 },
+            1 => {
+                // Carry on the run in progress, or start one.
+                if self.run.as_ref().is_none_or(|r| r.over) {
+                    self.run = Some(chaos::Run::new(self.progress.chaos_fighter(), new_seed()));
+                    self.progress.chaos_runs += 1;
+                    crate::save::store(&self.progress);
+                }
+                Screen::RunMap
+            }
+            2 => Screen::ChaosPick { kind: chaos::Kind::Quiz(pack), selected: 0 },
+            3 => Screen::ChaosPick { kind: chaos::Kind::Tug, selected: 0 },
+            4 => Screen::Online(Lobby::Choose { focus: 0, chaos: true }),
+            _ => Screen::Fighters { selected: self.progress.chaos_fighter().index() },
+        })
+    }
+
+    /// Choosing a fighter: arrows (or mouse) over the 3 x 2 grid, Enter to play as them
+    /// (if open), Esc back.
+    fn fighters_update(&mut self) -> Option<Screen> {
+        let hit = render::fighters_hit(Vec2::from(mouse_position()));
+        let (hovered, clicked) = self.list_mouse(hit);
+        let Screen::Fighters { selected } = &mut self.screen else {
+            return None;
+        };
+        let n = Fighter::ALL.len();
+        if let Some(i) = hovered {
+            *selected = i;
+        }
+        if is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::D) {
+            *selected = (*selected + 1) % n;
+        }
+        if is_key_pressed(KeyCode::Left) || is_key_pressed(KeyCode::A) {
+            *selected = (*selected + n - 1) % n;
+        }
+        if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) || is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::W) {
+            *selected = (*selected + 3) % n;
+        }
+        let back = Screen::Chaos { selected: 5, pack: 0 };
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(back);
+        }
+        let f = Fighter::from_index(*selected);
+        if (clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)) && self.progress.fighter_unlocked(f) {
+            set_mouse_cursor(CursorIcon::Default);
+            self.progress.chaos_fighter = f.id().to_owned();
+            crate::save::store(&self.progress);
+            return Some(back);
+        }
+        None
+    }
+
+    /// Choosing an opponent for a Chaos game: every fighter's shadow is open to fight.
+    fn chaos_pick_update(&mut self) -> Option<Screen> {
+        let hit = render::select_hit(Vec2::from(mouse_position()), Fighter::ALL.len());
+        let (hovered, clicked) = self.list_mouse(hit);
+        let Screen::ChaosPick { kind, selected } = &mut self.screen else {
+            return None;
+        };
+        let count = Fighter::ALL.len();
+        if let Some(i) = hovered {
+            *selected = i;
+        }
+        if is_key_pressed(KeyCode::Down) || is_key_pressed(KeyCode::S) {
+            *selected = (*selected + 1) % count;
+        }
+        if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::W) {
+            *selected = (*selected + count - 1) % count;
+        }
+        let (kind, i) = (*kind, *selected);
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::Chaos { selected: hub_index(kind), pack: match kind {
+                chaos::Kind::Quiz(p) => chaos::Pack::ALL.iter().position(|&q| q == p).unwrap_or(0),
+                _ => 0,
+            } });
+        }
+        if clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+            set_mouse_cursor(CursorIcon::Default);
+            let me = Side::new(self.progress.chaos_fighter(), Vec::new());
+            return Some(Screen::Play(Box::new(Session::new_chaos(kind, Fighter::from_index(i).profile(), i, me, &self.progress.settings))));
+        }
+        None
+    }
+
+    /// The Run's ladder: Enter fights the next floor (or, once the run is over, starts a
+    /// new one), Esc back to the hub (the run waits).
+    fn run_map_update(&mut self) -> Option<Screen> {
+        let back = Screen::Chaos { selected: 1, pack: 0 };
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Q) {
+            return Some(back);
+        }
+        if !(is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) || is_mouse_button_pressed(MouseButton::Left)) {
+            return None;
+        }
+        let run = match &self.run {
+            Some(r) if !r.over => r.clone(),
+            _ => {
+                let r = chaos::Run::new(self.progress.chaos_fighter(), new_seed());
+                self.progress.chaos_runs += 1;
+                crate::save::store(&self.progress);
+                self.run = Some(r);
+                return None;
+            }
+        };
+        let opponent = run.opponent();
+        let i = Fighter::of(&opponent).index();
+        Some(Screen::Play(Box::new(Session::new_chaos(chaos::Kind::Run, opponent, i, run.side(), &self.progress.settings))))
+    }
+
+    /// A won floor's relic pick: Left / Right (or mouse), Enter takes it, Esc skips.
+    fn relics_update(&mut self) -> Option<Screen> {
+        let choices = self.run.as_ref().map(chaos::Run::choices).unwrap_or_default();
+        if choices.is_empty() {
+            return Some(Screen::RunMap);
+        }
+        let hit = render::relics_hit(Vec2::from(mouse_position()), choices.len());
+        let (hovered, clicked) = self.list_mouse(hit);
+        let Screen::Relics { selected } = &mut self.screen else {
+            return None;
+        };
+        let n = choices.len();
+        if let Some(i) = hovered {
+            *selected = i;
+        }
+        *selected = (*selected).min(n - 1);
+        if is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::D) {
+            *selected = (*selected + 1) % n;
+        }
+        if is_key_pressed(KeyCode::Left) || is_key_pressed(KeyCode::A) {
+            *selected = (*selected + n - 1) % n;
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::RunMap);
+        }
+        if clicked || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+            let relic = choices[*selected];
+            if let Some(run) = &mut self.run {
+                run.relics.push(relic);
+            }
+            set_mouse_cursor(CursorIcon::Default);
+            return Some(Screen::RunMap);
+        }
+        None
     }
 
     fn extra(&self) -> Extra {
@@ -1531,7 +1891,15 @@ impl App {
             Screen::Campaign { selected } => render::draw_campaign(*selected, self.hover, self.progress.settings.scene, &self.progress),
             Screen::Credits { t } => render::draw_credits(*t, &self.progress, self.progress.settings.scene),
             Screen::Story { stage, outro, line, t } => render::draw_story(*stage, *outro, *line, *t, self.progress.settings.scene),
-            Screen::Select { selected } => render::draw_select(&SHADOWS, *selected, self.hover, self.progress.settings.scene, &self.progress),
+            Screen::Select { selected } => render::draw_select(&SHADOWS, *selected, self.hover, self.progress.settings.scene, &self.progress, None),
+            Screen::ChaosPick { kind, selected } => {
+                let list: Vec<crate::bot::Profile> = Fighter::ALL.iter().map(|f| f.profile()).collect();
+                render::draw_select(&list, *selected, self.hover, self.progress.settings.scene, &self.progress, Some(*kind));
+            }
+            Screen::Chaos { selected, pack } => render::draw_chaos_hub(*selected, chaos::Pack::ALL[*pack], self.hover, &self.progress, self.run.as_ref()),
+            Screen::Fighters { selected } => render::draw_fighters(*selected, self.hover, &self.progress),
+            Screen::RunMap => render::draw_run_map(self.run.as_ref(), &self.progress),
+            Screen::Relics { selected } => render::draw_relics(self.run.as_ref(), *selected, self.hover, &self.progress),
             Screen::Online(lobby) => render::draw_online(lobby, &self.player_name, &self.progress, crate::net::is_host()),
             Screen::Ranks { tab } => render::draw_ranks(*tab, &self.boards, self.user.as_ref(), account::status(), self.last_score.as_ref(), self.ranks_hover),
             Screen::Settings { tab, row, slot, rebinding, back } => {

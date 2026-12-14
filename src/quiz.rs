@@ -283,6 +283,17 @@ impl Quiz {
         std::mem::take(&mut self.events)
     }
 
+    /// Opens a question at once (a Pop Quiz), unless one is up already.
+    pub fn ask_now(&mut self) {
+        if self.open.is_some() {
+            return;
+        }
+        let question = self.next_question();
+        self.open = Some(Open { question, left: self.rules.answer_time, age: 0.0, wrong: Vec::new(), since_wrong: f32::MAX });
+        self.asked += 1;
+        self.events.push(QuizEvent::Asked);
+    }
+
     /// A question is up: the player's keys are locked (their piece still falls).
     pub fn is_open(&self) -> bool {
         self.open.is_some()

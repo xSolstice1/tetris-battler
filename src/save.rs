@@ -48,6 +48,13 @@ pub fn to_text(p: &Progress) -> String {
     for (id, stars) in &p.campaign {
         out += &format!("stage.{id}={stars}\n");
     }
+    if !p.chaos_fighter.is_empty() {
+        out += &format!("chaos.fighter={}\n", p.chaos_fighter);
+    }
+    if !p.chaos_beaten.is_empty() {
+        out += &format!("chaos.beaten={}\n", p.chaos_beaten.iter().cloned().collect::<Vec<_>>().join(","));
+    }
+    out += &format!("chaos.best={}\nchaos.runs={}\n", p.chaos_best, p.chaos_runs);
     out
 }
 
@@ -71,6 +78,10 @@ pub fn from_text(text: &str) -> Progress {
             "xp" => p.xp = value.parse().unwrap_or(p.xp),
             "classic_best" => p.classic_best = value.parse().unwrap_or(p.classic_best),
             "battle_best" => p.battle_best = value.parse().unwrap_or(p.battle_best),
+            "chaos.fighter" => p.chaos_fighter = value.to_owned(),
+            "chaos.beaten" => p.chaos_beaten = value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+            "chaos.best" => p.chaos_best = value.parse().unwrap_or(p.chaos_best),
+            "chaos.runs" => p.chaos_runs = value.parse().unwrap_or(p.chaos_runs),
             "style" => {
                 if let Some(s) = BlockStyle::ALL.into_iter().find(|s| s.id() == value) {
                     p.skin.style = s;
@@ -199,6 +210,10 @@ mod tests {
         p.skin.palette = Palette::Contrast;
         p.book_stars(0, 3);
         p.book_stars(1, 1);
+        p.chaos_fighter = "deon".to_owned();
+        p.chaos_beaten = ["luoyi".to_owned(), "terrynator".to_owned()].into_iter().collect();
+        p.chaos_best = 4;
+        p.chaos_runs = 2;
         p
     }
 
@@ -218,6 +233,8 @@ mod tests {
         assert!((a.best_time.unwrap() - 83.25).abs() < 0.01);
         assert!((a.best_pps.unwrap() - 1.32).abs() < 0.01);
         assert_eq!(back.campaign, p.campaign);
+        assert_eq!((back.chaos_fighter.as_str(), back.chaos_best, back.chaos_runs), ("deon", 4, 2));
+        assert_eq!(back.chaos_beaten, p.chaos_beaten);
         assert_eq!((back.stage_stars(0), back.stage_stars(1), back.stage_stars(2)), (3, 1, 0));
     }
 

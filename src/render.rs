@@ -49,6 +49,10 @@ pub fn cell_color(cell: Cell) -> Color {
     match cell {
         Cell::Piece(kind) => piece_color(kind),
         Cell::Garbage => hex(0x5a6275),
+        Cell::Ice => hex(0x9fe8ff),
+        Cell::Bomb => hex(0x3a2a2a),
+        Cell::Vine => hex(0x3f9b4a),
+        Cell::Wall => hex(0x2a2f3d),
     }
 }
 
@@ -155,6 +159,11 @@ impl View {
 
     pub(crate) fn text_mixed_right(&self, t: &str, right: f32, y: f32, size: f32, c: Color) {
         self.text_mixed(t, right - self.measure_mixed(t, size), y, size, c);
+    }
+
+    fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, t: f32, c: Color) {
+        let s = self.scale;
+        draw_line(self.ox + x1 * s, self.oy + y1 * s, self.ox + x2 * s, self.oy + y2 * s, t * s, c);
     }
 
     fn triangle(&self, a: Vec2, b: Vec2, c: Vec2, color: Color) {
@@ -713,6 +722,9 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
                 }
                 let c = if game.game_over { hex(0x4a5064) } else { cell_color(cell) };
                 v.block(px, py + offset, CELL, c);
+                if !game.game_over {
+                    draw_cell_mark(&v, cell, px, py + offset, CELL, game.bomb_fuse);
+                }
             }
         }
     }
@@ -727,6 +739,22 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
         let danger = pending >= 4;
         let pulse = if danger && !still { 0.75 + 0.25 * (get_time() as f32 * 12.0).sin() } else { 1.0 };
         v.rect(BOARD_X - 14.0, BOARD_Y + BOARD_H - h, 8.0, h, with_alpha(hex(0xff4f6d), pulse));
+        // Cursed chunks show their curse's colour (oldest at the bottom: it rises first).
+        let mut y = BOARD_Y + BOARD_H;
+        for (lines, curse) in game.pending_curses() {
+            let ch = lines as f32 * CELL;
+            let c = match curse {
+                crate::board::Curse::None => None,
+                crate::board::Curse::Ice => Some(cell_color(Cell::Ice)),
+                crate::board::Curse::Bomb => Some(hex(0xffb347)),
+                crate::board::Curse::Vine => Some(cell_color(Cell::Vine)),
+            };
+            let top = (y - ch).max(BOARD_Y + BOARD_H - h);
+            if let Some(c) = c {
+                v.rect(BOARD_X - 14.0, top, 8.0, y - top, with_alpha(c, pulse));
+            }
+            y = top;
+        }
     }
 
     if !game.game_over {
@@ -825,9 +853,14 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
         ("KPP", stats::fmt_rate(s.kpp(), 2)),
     ];
     let table = Rect::new(LEFT_X, BOARD_Y + 352.0, PANEL_W, live.len() as f32 * 25.0 + 12.0);
-    ui::section(&v, LEFT_X, table.y - 10.0, PANEL_W, "LIVE", hex(ui::TEXT2));
-    ui::panel(&v, table, &ui::Panel::themed(t.panel, t.panel_line));
-    for (i, (label, value)) in live.iter().enumerate() {
+    let chaos_on = versus.and_then(|vs| vs.chaos.as_ref());
+    if let Some(c) = chaos_on {
+        draw_chaos_card(&v, c, &opts.keys, still);
+    } else {
+        ui::section(&v, LEFT_X, table.y - 10.0, PANEL_W, "LIVE", hex(ui::TEXT2));
+        ui::panel(&v, table, &ui::Panel::themed(t.panel, t.panel_line));
+    }
+    for (i, (label, value)) in live.iter().enumerate().filter(|_| chaos_on.is_none()) {
         let y = table.y + 6.0 + i as f32 * 25.0;
         if i % 2 == 1 {
             v.rect(table.x + 4.0, y, table.w - 8.0, 25.0, Color::new(1.0, 1.0, 1.0, 0.025));
@@ -894,6 +927,15 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
         match &vs.party {
             Some(party) => draw_party_panel(&v, vs, party, still),
             None => draw_versus_panel(&v, vs, scene_still),
+        }
+        if let Some(c) = &vs.chaos {
+            draw_chaos_opponent(&v, vs, c);
+            if vs.tug {
+                draw_tug_bar(&v, game, vs);
+            }
+            if !vs.over() {
+                draw_chaos_overlays(&v, vs, c, still);
+            }
         }
         if let Some(sv) = &stage {
             draw_stage_banner(&v, sv, vs);
@@ -1446,6 +1488,9 @@ fn draw_versus_panel(v: &View, vs: &Versus, still: bool) {
             if let Some(c) = g.board.get(x, y) {
                 let (px, py) = cell(x as i32, y as i32);
                 v.block(px, py, OPP_CELL, if g.game_over { hex(0x4a5064) } else { cell_color(c) });
+                if !g.game_over {
+                    draw_cell_mark(v, c, px, py, OPP_CELL, g.bomb_fuse);
+                }
             }
         }
     }
@@ -2078,25 +2123,43 @@ fn draw_versus_results(v: &View, vs: &Versus, won: bool, mine: &Stats, reward: O
     match stage {
         Some(_) if won => ui::hints(v, cx, card.bottom() - 18.0, &[("Enter", "continue"), ("R", "replay"), ("Esc", "map")], 15.0),
         Some(_) => ui::hints(v, cx, card.bottom() - 18.0, &[("Enter", "try again"), ("Esc", "map")], 15.0),
+        None if vs.chaos.as_ref().is_some_and(|c| c.kind == crate::chaos::Kind::Run) => {
+            let next = if won { "pick a relic" } else { "the ladder" };
+            ui::hints(v, cx, card.bottom() - 18.0, &[("Enter", next)], 15.0);
+        }
         None => results_hints(v, card, "rematch"),
     }
 }
 
 /// The opponent select screen: one row per shadow (keyboard or mouse), details below.
-pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>, scene_on: bool, progress: &Progress) {
+/// `chaos`: choosing an opponent for that Chaos game (every one open, their moves shown).
+pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>, scene_on: bool, progress: &Progress, chaos: Option<crate::chaos::Kind>) {
     clear_background(hex(0x0b0d14));
     let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
     let theme = shadows.get(selected).map_or_else(Theme::classic, Theme::shadow);
     scene::draw_menu_backdrop(&v, CLASSIC_W, theme, scene_on);
     let cx = CLASSIC_W / 2.0;
-    ui::text_shadow_centered(&v, "CHOOSE YOUR SHADOW", cx, 92.0, ui::TITLE, WHITE);
-    v.text_centered("a true 1v1 against a bot at its own pace", cx, 124.0, 18.0, hex(ui::TEXT3));
+    match chaos {
+        Some(kind) => {
+            ui::text_shadow_centered(&v, "CHOOSE YOUR OPPONENT", cx, 92.0, ui::TITLE, WHITE);
+            let mode = match kind {
+                crate::chaos::Kind::Quiz(p) => format!("QUIZ BRAWL: {}", p.name()),
+                k => k.label().to_owned(),
+            };
+            let me = progress.chaos_fighter();
+            ui::caps_centered(&v, &format!("CHAOS {mode}   ·   YOU PLAY AS {}", me.name().to_uppercase()), cx, 124.0, 13.0, hex(ui::PINK), 2.0);
+        }
+        None => {
+            ui::text_shadow_centered(&v, "CHOOSE YOUR SHADOW", cx, 92.0, ui::TITLE, WHITE);
+            v.text_centered("a true 1v1 against a bot at its own pace", cx, 124.0, 18.0, hex(ui::TEXT3));
+        }
+    }
     for (i, p) in shadows.iter().enumerate() {
         let r = select_item_rect(i);
         let active = i == selected;
         let hovered = hover == Some(MenuHit::Item(i));
         let accent = hex(p.color);
-        let locked = !progress.shadow_unlocked(p);
+        let locked = chaos.is_none() && !progress.shadow_unlocked(p);
         ui::button_bg(&v, r, 9.0, ui::State::new(active, hovered), accent);
         if !active {
             // A sliver of the shadow's colour, so the list reads at a glance.
@@ -2116,7 +2179,11 @@ pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>,
         // Your record against them, under the name.
         let rec = progress.record(p.portrait);
         let line_y = r.y + r.h * 0.76;
-        if let (true, Some(key)) = (locked, p.unlock) {
+        if chaos.is_some() {
+            let f = crate::chaos::Fighter::of(p);
+            let w = ui::pill(&v, name_x, line_y, f.move_name(), 10.0, accent, ui::Pill::Soft);
+            ui::caps(&v, f.role(), name_x + w + 8.0, ui::baseline(line_y, 10.0), 10.0, hex(ui::TEXT3), 1.5);
+        } else if let (true, Some(key)) = (locked, p.unlock) {
             let name = shadows.iter().find(|s| s.portrait == key).map_or(key, |s| s.name);
             v.text(&format!("beat {name} to unlock"), name_x, ui::baseline(line_y, 14.0), 14.0, hex(ui::ORANGE));
         } else if rec.wins + rec.losses == 0 {
@@ -2138,6 +2205,16 @@ pub fn draw_select(shadows: &[Profile], selected: usize, hover: Option<MenuHit>,
         let accent = hex(p.color);
         ui::panel(&v, card, &ui::Panel::card().tint(accent, 0.06));
         ui::accent_bar(&v, card, accent);
+        if chaos.is_some() {
+            // Their move, and whether beating them has opened them as a fighter.
+            let f = crate::chaos::Fighter::of(p);
+            ui::caps_centered(&v, &format!("THEIR MOVE: {}", f.move_name()), cx, card.y + 26.0, 12.0, accent, 2.0);
+            v.text_centered(f.move_text(), cx, card.y + 50.0, ui::fit(&v, f.move_text(), 16.0, card.w - 40.0), hex(ui::TEXT2));
+            let (label, c) = if progress.fighter_unlocked(f) { ("YOU CAN PLAY AS THEM", ui::GREEN) } else { ("BEAT THEM TO PLAY AS THEM", ui::ORANGE) };
+            ui::pill(&v, card.x + 20.0, card.y + 72.0, label, 10.0, hex(c), ui::Pill::Soft);
+            ui::hints(&v, cx, 722.0, &[("Up/Down", "or mouse to choose"), ("Enter", "fight"), ("Esc", "back")], 13.0);
+            return;
+        }
         v.text_centered(p.blurb, cx, card.y + 28.0, ui::fit(&v, p.blurb, 18.0, card.w - 40.0), hex(ui::TEXT2));
         ui::rule(&v, card.x + 20.0, card.y + 42.0, card.w - 40.0, Color::new(1.0, 1.0, 1.0, 0.1));
         let rec = progress.record(p.portrait);
@@ -3212,23 +3289,35 @@ pub fn draw_online(lobby: &crate::app::Lobby, me: &str, progress: &Progress, hos
     let title = match lobby {
         Lobby::Room { kind: crate::online::RoomKind::Party, .. } => "PARTY ROOM",
         Lobby::Room { kind: crate::online::RoomKind::Duel, .. } => "ONLINE 1V1",
+        Lobby::Room { kind: crate::online::RoomKind::Chaos, .. } => "CHAOS BRAWL",
+        Lobby::Room { kind: crate::online::RoomKind::Tug, .. } => "TUG OF WAR",
+        Lobby::Choose { chaos: true, .. } | Lobby::Typing { chaos: true, .. } => "CHAOS ONLINE",
         _ => "ONLINE",
     };
     ui::text_shadow_centered(&v, title, cx, 150.0, ui::TITLE, WHITE);
     ui::caps_centered(&v, &format!("PLAYING AS {me}"), cx, 186.0, ui::CAPS, hex(ui::TEXT3), 2.0);
     let mouse = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(Vec2::from(mouse_position()));
     match lobby {
-        Lobby::Choose { focus } => {
-            let options = [("CREATE 1V1", "a room for you and a friend"), ("CREATE PARTY", "free-for-all, up to 10 players"), ("JOIN ROOM", "type a friend's code")];
+        Lobby::Choose { focus, chaos } => {
+            let options = if *chaos {
+                [("CREATE BRAWL", "a Chaos 1v1: fighters, moves, curses"), ("CREATE TUG OF WAR", "push the wall into their field"), ("JOIN ROOM", "type a friend's code")]
+            } else {
+                [("CREATE 1V1", "a room for you and a friend"), ("CREATE PARTY", "free-for-all, up to 10 players"), ("JOIN ROOM", "type a friend's code")]
+            };
             for (i, (label, hint)) in options.iter().enumerate() {
                 let r = online_button_rect(i);
                 let st = ui::State::new(*focus == i, r.contains(mouse));
                 ui::button(&v, r, label, 24.0, st, hex(ui::GOLD));
                 v.text_centered(hint, cx, r.bottom() + 16.0, 14.0, hex(ui::TEXT3));
             }
-            v.text_centered("Everyone gets the same pieces. In a party, each attack hits a random rival.", cx, 548.0, 16.0, hex(ui::TEXT2));
+            let note = if *chaos {
+                format!("You play as {}. Both of you need this version of the game.", progress.chaos_fighter().name())
+            } else {
+                "Everyone gets the same pieces. In a party, each attack hits a random rival.".to_owned()
+            };
+            v.text_centered(&note, cx, 548.0, 16.0, hex(ui::TEXT2));
         }
-        Lobby::Typing { code } => {
+        Lobby::Typing { code, .. } => {
             let card = Rect::new(cx - 200.0, 260.0, 400.0, 220.0);
             ui::panel(&v, card, &ui::Panel::card());
             ui::caps_centered(&v, "ENTER THE ROOM CODE", cx, card.y + 40.0, ui::CAPS, hex(ui::TEXT2), 2.0);
@@ -3263,8 +3352,8 @@ pub fn draw_online(lobby: &crate::app::Lobby, me: &str, progress: &Progress, hos
                 (_, RoomKind::Party) if names.is_empty() => ("Waiting for players...".to_owned(), hex(ui::TEXT2), false),
                 (_, RoomKind::Party) if host => ("Press Enter to start".to_owned(), hex(ui::GREEN), false),
                 (_, RoomKind::Party) => ("Waiting for the host to start...".to_owned(), hex(ui::TEXT2), false),
-                (_, RoomKind::Duel) if !names.is_empty() => (format!("{} is here. Starting...", names[0].1), hex(ui::GREEN), true),
-                (_, RoomKind::Duel) => ("Waiting for your opponent...".to_owned(), hex(ui::TEXT2), false),
+                (_, RoomKind::Duel | RoomKind::Chaos | RoomKind::Tug) if !names.is_empty() => (format!("{} is here. Starting...", names[0].1), hex(ui::GREEN), true),
+                (_, RoomKind::Duel | RoomKind::Chaos | RoomKind::Tug) => ("Waiting for your opponent...".to_owned(), hex(ui::TEXT2), false),
                 (_, RoomKind::Unknown) => ("Joining...".to_owned(), hex(ui::TEXT2), false),
             };
             if party {
@@ -3722,4 +3811,468 @@ pub fn draw_credits(t: f32, progress: &Progress, scene_on: bool) {
         v.text_centered("Every stage is still there for its stars.", cx, 444.0, 16.0, with_alpha(hex(ui::TEXT2), k));
     }
     ui::hints(&v, cx, 736.0, &[("Enter", "hold to speed up"), ("Esc", "back to the map")], 13.0);
+}
+
+// ───────────── Block Brawl: Chaos ─────────────
+
+use crate::chaos::{self as chaos_mode, Fighter, Relic};
+
+fn chaos_hub_rect(i: usize) -> Rect {
+    Rect::new(CLASSIC_W / 2.0 - 210.0, 236.0 + i as f32 * 58.0, 420.0, 48.0)
+}
+
+/// The Chaos hub option under `screen_pos`, if any.
+pub fn chaos_hub_hit(screen_pos: Vec2) -> Option<MenuHit> {
+    let p = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(screen_pos);
+    (0..crate::app::CHAOS_HUB.len()).find(|&i| chaos_hub_rect(i).contains(p)).map(MenuHit::Item)
+}
+
+/// The "BLOCK BRAWL: CHAOS" title, centred at `y`.
+fn chaos_title(v: &View, y: f32) {
+    let cx = CLASSIC_W / 2.0;
+    let (a, b) = ("BLOCK BRAWL", "CHAOS");
+    let (sa, sb) = (40.0, 52.0);
+    let wa = ui::text_w(v, a, sa);
+    let wb = ui::text_w(v, b, sb);
+    let x = cx - (wa + 16.0 + wb) / 2.0;
+    ui::text_shadow(v, a, x, y, sa, hex(ui::GOLD));
+    // The CHAOS half jitters a little, as if it can't sit still.
+    let t = get_time() as f32;
+    let j = (t * 9.0).sin() * 1.2;
+    ui::text_shadow(v, b, x + wa + 16.0 + j, y + 2.0 - j * 0.5, sb, hex(ui::PINK));
+}
+
+/// A small card for the fighter being played: portrait, name, move.
+fn fighter_chip(v: &View, f: Fighter, r: Rect) {
+    let p = f.profile();
+    let accent = hex(p.color);
+    ui::panel(v, r, &ui::Panel::card().tint(accent, 0.08));
+    let face = r.h - 12.0;
+    draw_portrait(v, &p, r.x + 6.0, r.y + 6.0, face, WHITE);
+    let x = r.x + face + 18.0;
+    ui::caps(v, "PLAYING AS", x, r.y + 20.0, 10.0, hex(ui::TEXT3), 2.0);
+    text_mixed_shadow(v, p.name, x, r.y + 44.0, 22.0, accent);
+    ui::pill_right(v, r.right() - 12.0, r.y + r.h / 2.0, f.move_name(), 10.0, accent, ui::Pill::Soft);
+}
+
+/// The Chaos hub: its games, the fighter you're playing as, and the Run in progress.
+pub fn draw_chaos_hub(selected: usize, pack: chaos_mode::Pack, hover: Option<MenuHit>, progress: &Progress, run: Option<&chaos_mode::Run>) {
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    let me = progress.chaos_fighter();
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::shadow(&me.profile()), progress.settings.scene);
+    let cx = CLASSIC_W / 2.0;
+    chaos_title(&v, 92.0);
+    fighter_chip(&v, me, Rect::new(cx - 210.0, 128.0, 420.0, 76.0));
+    for (i, (label, _)) in crate::app::CHAOS_HUB.iter().enumerate() {
+        let r = chaos_hub_rect(i);
+        let st = ui::State::new(i == selected, hover == Some(MenuHit::Item(i)));
+        let accent = if i == 1 { hex(ui::GOLD) } else { hex(ui::PINK) };
+        ui::button(&v, r, label, 22.0, st, accent);
+        let cy = r.center().y;
+        match i {
+            1 => {
+                let tag = match run {
+                    Some(r) if !r.over => format!("FLOOR {}/{}", r.floor + 1, chaos_mode::RUN_FLOORS.len()),
+                    _ if progress.chaos_best > 0 => format!("BEST {}/{}", progress.chaos_best, chaos_mode::RUN_FLOORS.len()),
+                    _ => "NEW".to_owned(),
+                };
+                ui::pill_right(&v, r.right() - 14.0, cy, &tag, 10.0, hex(ui::GOLD), ui::Pill::Soft);
+            }
+            2 => {
+                // The pack, with arrows when focused.
+                let right = r.right() - 14.0;
+                let w = ui::pill_right(&v, right - if i == selected { 18.0 } else { 0.0 }, cy, pack.name(), 10.0, hex(ui::CYAN), ui::Pill::Soft);
+                if i == selected {
+                    ui::chevron(&v, right - 6.0, cy, 7.0, 1.0, hex(ui::TEXT2));
+                    ui::chevron(&v, right - 18.0 - w - 12.0, cy, 7.0, -1.0, hex(ui::TEXT2));
+                }
+            }
+            _ => {}
+        }
+    }
+    let blurb = crate::app::CHAOS_HUB.get(selected).map_or("", |h| h.1);
+    let by = chaos_hub_rect(crate::app::CHAOS_HUB.len()).y + 14.0;
+    v.text_centered(blurb, cx, by, ui::fit(&v, blurb, 17.0, 600.0), hex(ui::TEXT2));
+    // What coloured clears do: mostly one colour of piece sets off its element.
+    ui::caps_centered(&v, "COLOURED CLEARS", cx, by + 34.0, 10.0, hex(ui::TEXT3), 2.5);
+    let els = chaos_mode::Element::ALL;
+    for (row, range) in [(0, 0..3), (1, 3..5)] {
+        let labels: Vec<String> = els[range].iter().map(|e| format!("{}  {}", e.name(), e.what())).collect();
+        let total: f32 = labels.iter().map(|l| ui::pill_w(&v, l, 9.0) + 8.0).sum::<f32>() - 8.0;
+        let mut x = cx - total / 2.0;
+        let start = if row == 0 { 0 } else { 3 };
+        for (j, l) in labels.iter().enumerate() {
+            x += ui::pill(&v, x, by + 54.0 + row as f32 * 24.0, l, 9.0, hex(els[start + j].color()), ui::Pill::Soft) + 8.0;
+        }
+    }
+    ui::hints(&v, cx, 722.0, &[("Up/Down", "choose"), ("Enter", "go"), ("Esc", "back")], 13.0);
+}
+
+fn fighter_card_rect(i: usize) -> Rect {
+    let (w, h, gap) = (224.0, 244.0, 14.0);
+    let (col, row) = (i % 3, i / 3);
+    Rect::new(CLASSIC_W / 2.0 - 1.5 * w - gap + col as f32 * (w + gap), 140.0 + row as f32 * (h + gap), w, h)
+}
+
+/// The fighter card under `screen_pos`, if any.
+pub fn fighters_hit(screen_pos: Vec2) -> Option<MenuHit> {
+    let p = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(screen_pos);
+    (0..Fighter::ALL.len()).find(|&i| fighter_card_rect(i).contains(p)).map(MenuHit::Item)
+}
+
+/// Choosing a fighter: a card each (portrait, role, move); locked ones say how to open them.
+pub fn draw_fighters(selected: usize, hover: Option<MenuHit>, progress: &Progress) {
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    let focus = Fighter::from_index(selected);
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::shadow(&focus.profile()), progress.settings.scene);
+    let cx = CLASSIC_W / 2.0;
+    ui::text_shadow_centered(&v, "CHOOSE YOUR FIGHTER", cx, 86.0, ui::TITLE, WHITE);
+    v.text_centered("each has one move: fill the meter by clearing lines, then cast it", cx, 116.0, 17.0, hex(ui::TEXT3));
+    let playing = progress.chaos_fighter();
+    for (i, &f) in Fighter::ALL.iter().enumerate() {
+        let r = fighter_card_rect(i);
+        let p = f.profile();
+        let accent = hex(p.color);
+        let open = progress.fighter_unlocked(f);
+        let st = ui::State::new(i == selected, hover == Some(MenuHit::Item(i)));
+        ui::button_bg(&v, r, 12.0, st, accent);
+        let face = 84.0;
+        let (fx, fy) = (r.x + 14.0, r.y + 14.0);
+        let tint = if open { WHITE } else { Color::new(0.25, 0.25, 0.28, 1.0) };
+        draw_portrait(&v, &p, fx, fy, face, tint);
+        ui::stroke(&v, Rect::new(fx - 2.0, fy - 2.0, face + 4.0, face + 4.0), 4.0, 1.0, with_alpha(accent, 0.7));
+        if !open {
+            draw_lock(&v, fx + face / 2.0, fy + face / 2.0);
+        }
+        let tx = fx + face + 12.0;
+        let room = r.right() - tx - 10.0;
+        let nw = v.measure_mixed(p.name, 22.0);
+        let size = if nw > room { 22.0 * room / nw } else { 22.0 };
+        text_mixed_shadow(&v, p.name, tx, fy + 30.0, size, if open { WHITE } else { hex(ui::TEXT3) });
+        ui::pill(&v, tx, fy + 52.0, f.role(), 9.0, accent, ui::Pill::Soft);
+        if f == playing {
+            ui::pill(&v, tx, fy + 74.0, "PLAYING", 9.0, hex(ui::GREEN), ui::Pill::Solid);
+        }
+        ui::caps(&v, f.move_name(), r.x + 14.0, r.y + 128.0, 12.0, accent, 1.5);
+        let text = if open { f.move_text().to_owned() } else { format!("Beat {}'s shadow (any mode) to play as them.", p.name) };
+        for (j, line) in wrap(&v, &text, 15.0, r.w - 28.0).iter().take(5).enumerate() {
+            v.text(line, r.x + 14.0, r.y + 152.0 + j as f32 * 19.0, 15.0, hex(if open { ui::TEXT2 } else { ui::ORANGE }));
+        }
+    }
+    let pick = if progress.fighter_unlocked(focus) { "play as them" } else { "locked" };
+    ui::hints(&v, cx, 722.0, &[("Arrows", "choose"), ("Enter", pick), ("Esc", "back")], 13.0);
+}
+
+/// A row of held relics (coloured pills) from `x` at `cy`; returns the width used.
+fn relic_pills(v: &View, relics: &[Relic], x: f32, cy: f32, max_w: f32) -> f32 {
+    let mut cur = x;
+    for r in relics {
+        let w = ui::pill_w(v, r.name(), 9.0);
+        if cur + w > x + max_w {
+            break;
+        }
+        cur += ui::pill(v, cur, cy, r.name(), 9.0, hex(r.color()), ui::Pill::Soft) + 5.0;
+    }
+    cur - x
+}
+
+/// The Run's ladder: nine floors, the ones cleared, the next, and the relics held.
+pub fn draw_run_map(run: Option<&chaos_mode::Run>, progress: &Progress) {
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    let cx = CLASSIC_W / 2.0;
+    let Some(run) = run else {
+        scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::classic(), progress.settings.scene);
+        return;
+    };
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::shadow(&run.opponent()), progress.settings.scene);
+    ui::text_shadow_centered(&v, "CHAOS RUN", cx, 74.0, ui::TITLE, hex(ui::GOLD));
+    let f = run.fighter;
+    ui::caps_centered(&v, &format!("AS {}   ·   {}   ·   BEST {}/{}", f.name().to_uppercase(), f.move_name(), progress.chaos_best, chaos_mode::RUN_FLOORS.len()), cx, 104.0, 12.0, hex(ui::TEXT2), 2.0);
+    let n = chaos_mode::RUN_FLOORS.len();
+    let t = get_time() as f32;
+    for i in 0..n {
+        let key = chaos_mode::RUN_FLOORS[i];
+        let p = crate::bot::find(key).unwrap_or(crate::bot::SHADOWS[0]);
+        let r = Rect::new(cx - 230.0, 124.0 + i as f32 * 52.0, 460.0, 46.0);
+        let done = i < run.floor;
+        let next = i == run.floor && !run.over;
+        let lost_here = i == run.floor && run.over && !run.won_all();
+        let accent = hex(p.color);
+        let st = ui::State::new(next, false);
+        ui::button_bg(&v, r, 9.0, st, if lost_here { hex(ui::PINK) } else { accent });
+        if next {
+            let pulse = 0.5 + 0.5 * (t * 4.0).sin();
+            ui::stroke(&v, r, 9.0, 2.0, with_alpha(accent, 0.5 + 0.5 * pulse));
+        }
+        ui::caps(&v, &format!("{}", i + 1), r.x + 14.0, ui::baseline(r.center().y, 16.0), 16.0, hex(ui::TEXT3), 1.0);
+        let face = r.h - 10.0;
+        let ahead = i > run.floor;
+        let tint = if ahead { Color::new(0.35, 0.35, 0.4, 1.0) } else { WHITE };
+        draw_portrait(&v, &p, r.x + 42.0, r.y + 5.0, face, tint);
+        text_mixed_shadow(&v, p.name, r.x + 42.0 + face + 12.0, r.y + r.h * 0.62, 19.0, if ahead { hex(ui::TEXT3) } else { WHITE });
+        let (tag, c, style) = if done {
+            ("CLEARED", ui::GREEN, ui::Pill::Soft)
+        } else if next {
+            ("NEXT", ui::GOLD, ui::Pill::Solid)
+        } else if lost_here {
+            ("FELL HERE", ui::PINK, ui::Pill::Solid)
+        } else {
+            (p.rank, ui::TEXT3, ui::Pill::Soft)
+        };
+        ui::pill_right(&v, r.right() - 14.0, r.center().y, tag, 10.0, hex(c), style);
+    }
+    let y = 124.0 + n as f32 * 52.0 + 18.0;
+    ui::caps(&v, "RELICS", cx - 230.0, ui::baseline(y, 11.0), 11.0, hex(ui::TEXT2), 2.0);
+    if run.relics.is_empty() {
+        v.text("none yet: win a floor to pick one", cx - 160.0, ui::baseline(y, 15.0), 15.0, hex(ui::TEXT4));
+    } else {
+        relic_pills(&v, &run.relics, cx - 160.0, y, 390.0);
+    }
+    let (status, go) = if run.won_all() {
+        ("RUN COMPLETE: EVERY FLOOR CLEARED!", "new run")
+    } else if run.over {
+        ("RUN OVER", "new run")
+    } else {
+        ("", "fight the next floor")
+    };
+    if !status.is_empty() {
+        ui::caps_centered(&v, status, cx, 52.0 + 0.0, 12.0, hex(if run.won_all() { ui::GOLD } else { ui::PINK }), 2.5);
+    }
+    ui::hints(&v, cx, 736.0, &[("Enter", go), ("Esc", "hub")], 13.0);
+}
+
+fn relic_card_rect(i: usize, n: usize) -> Rect {
+    let (w, gap) = (214.0, 18.0);
+    let total = n as f32 * w + (n.saturating_sub(1)) as f32 * gap;
+    Rect::new(CLASSIC_W / 2.0 - total / 2.0 + i as f32 * (w + gap), 250.0, w, 270.0)
+}
+
+/// The relic card under `screen_pos`, if any.
+pub fn relics_hit(screen_pos: Vec2, n: usize) -> Option<MenuHit> {
+    let p = View::fit_window(Vec2::ZERO, CLASSIC_W).to_virtual(screen_pos);
+    (0..n).find(|&i| relic_card_rect(i, n).contains(p)).map(MenuHit::Item)
+}
+
+/// A relic's emblem: a gem in its colour.
+fn relic_gem(v: &View, r: Relic, cx: f32, cy: f32, size: f32, glow: f32) {
+    let c = hex(r.color());
+    ui::radial(v, cx, cy, size * 1.6, size * 1.6, with_alpha(c, 0.25 * glow), with_alpha(c, 0.0));
+    let pts = [vec2(cx, cy - size), vec2(cx + size * 0.8, cy), vec2(cx, cy + size), vec2(cx - size * 0.8, cy)];
+    v.triangle(pts[0], pts[1], pts[3], mix_colors(c, WHITE, 0.35));
+    v.triangle(pts[1], pts[2], pts[3], shade(c, 0.75));
+}
+
+/// After a won floor: three relics to choose from.
+pub fn draw_relics(run: Option<&chaos_mode::Run>, selected: usize, hover: Option<MenuHit>, progress: &Progress) {
+    clear_background(hex(0x0b0d14));
+    let v = View::fit_window(Vec2::ZERO, CLASSIC_W);
+    scene::draw_menu_backdrop(&v, CLASSIC_W, Theme::classic(), progress.settings.scene);
+    let cx = CLASSIC_W / 2.0;
+    let Some(run) = run else {
+        return;
+    };
+    ui::text_shadow_centered(&v, "FLOOR CLEARED!", cx, 120.0, ui::TITLE, hex(ui::GOLD));
+    ui::caps_centered(&v, &format!("CHOOSE A RELIC   ·   NEXT: {}", run.opponent().name.to_uppercase()), cx, 156.0, 13.0, hex(ui::TEXT2), 2.0);
+    if !run.relics.is_empty() {
+        let w = run.relics.iter().map(|r| ui::pill_w(&v, r.name(), 9.0) + 5.0).sum::<f32>();
+        relic_pills(&v, &run.relics, cx - w / 2.0, 200.0, 640.0);
+    }
+    let choices = run.choices();
+    let t = get_time() as f32;
+    for (i, &relic) in choices.iter().enumerate() {
+        let r = relic_card_rect(i, choices.len());
+        let on = i == selected;
+        let st = ui::State::new(on, hover == Some(MenuHit::Item(i)));
+        let accent = hex(relic.color());
+        let lift = if on { 6.0 + 2.0 * (t * 3.0).sin() } else { 0.0 };
+        let r = Rect::new(r.x, r.y - lift, r.w, r.h);
+        ui::button_bg(&v, r, 14.0, st, accent);
+        relic_gem(&v, relic, r.center().x, r.y + 70.0, 28.0, if on { 1.0 } else { 0.4 });
+        ui::caps_centered(&v, relic.name(), r.center().x, r.y + 136.0, 15.0, if on { WHITE } else { hex(ui::INK) }, 2.0);
+        for (j, line) in wrap(&v, relic.text(), 15.0, r.w - 28.0).iter().take(5).enumerate() {
+            v.text_centered(line, r.center().x, r.y + 166.0 + j as f32 * 20.0, 15.0, hex(ui::TEXT2));
+        }
+    }
+    ui::hints(&v, cx, 722.0, &[("Left/Right", "choose"), ("Enter", "take it"), ("Esc", "skip")], 13.0);
+}
+
+/// Marks on a cursed (or wall) cell: ice cracks, a bomb's fuse, vine leaves, wall hatching.
+pub(crate) fn draw_cell_mark(v: &View, cell: Cell, px: f32, py: f32, size: f32, fuse: Option<u32>) {
+    let line = (size / 16.0).max(1.0);
+    match cell {
+        Cell::Ice => {
+            let c = Color::new(1.0, 1.0, 1.0, 0.55);
+            v.line(px + size * 0.2, py + size * 0.25, px + size * 0.5, py + size * 0.55, line, c);
+            v.line(px + size * 0.5, py + size * 0.55, px + size * 0.8, py + size * 0.4, line, c);
+            v.line(px + size * 0.5, py + size * 0.55, px + size * 0.45, py + size * 0.85, line, c);
+        }
+        Cell::Bomb => {
+            let (cx, cy) = (px + size / 2.0, py + size / 2.0 + size * 0.05);
+            v.circle(cx, cy, size * 0.3, hex(0x15101a));
+            v.circle(cx - size * 0.1, cy - size * 0.1, size * 0.08, Color::new(1.0, 1.0, 1.0, 0.35));
+            v.line(cx + size * 0.15, cy - size * 0.25, cx + size * 0.3, cy - size * 0.4, line * 1.5, hex(0xffb347));
+            if let Some(n) = fuse {
+                let blink = n <= 2 && (get_time() as f32 * 8.0).sin() > 0.0;
+                let c = if n <= 2 { hex(if blink { 0xffffff } else { 0xff4f6d }) } else { hex(0xffd23f) };
+                v.text_centered(&n.to_string(), cx, cy + size * 0.15, size * 0.5, c);
+            }
+        }
+        Cell::Vine => {
+            let c = hex(0x9be36b);
+            v.line(px + size * 0.15, py + size * 0.85, px + size * 0.85, py + size * 0.15, line * 1.4, c);
+            v.circle(px + size * 0.35, py + size * 0.45, size * 0.1, c);
+            v.circle(px + size * 0.62, py + size * 0.62, size * 0.1, c);
+        }
+        Cell::Wall => {
+            let c = Color::new(1.0, 1.0, 1.0, 0.07);
+            for k in 0..3 {
+                let o = k as f32 * size / 3.0;
+                v.line(px + o, py + size, px + o + size / 3.0, py, line, c);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Chaos, in play: the player's fighter card (meter, move, key, timers, relics) where the
+/// live stats would be.
+fn draw_chaos_card(v: &View, c: &chaos_mode::Chaos, keys: &crate::settings::Keys, still: bool) {
+    let side = &c.me;
+    let f = side.fighter;
+    let p = f.profile();
+    let accent = hex(p.color);
+    let card = Rect::new(LEFT_X, BOARD_Y + 352.0, PANEL_W, 186.0);
+    ui::section(v, LEFT_X, card.y - 10.0, PANEL_W, "FIGHTER", hex(ui::TEXT2));
+    ui::panel(v, card, &ui::Panel::card().tint(accent, 0.08));
+    let face = 44.0;
+    draw_portrait(v, &p, card.x + 10.0, card.y + 10.0, face, WHITE);
+    let nx = card.x + face + 18.0;
+    let room = card.right() - nx - 8.0;
+    let nw = v.measure_mixed(p.name, 18.0);
+    let size = if nw > room { 18.0 * room / nw } else { 18.0 };
+    text_mixed_shadow(v, p.name, nx, card.y + 30.0, size, accent);
+    ui::caps(v, f.role(), nx, card.y + 48.0, 9.0, hex(ui::TEXT3), 1.5);
+    // The move and its meter.
+    let full = side.full();
+    let t = get_time() as f32;
+    let name = f.move_name();
+    ui::caps(v, name, card.x + 10.0, card.y + 76.0, ui::fit(v, name, 11.0, card.w - 20.0).min(11.0), if full { WHITE } else { hex(ui::TEXT2) }, 1.0);
+    let bar = Rect::new(card.x + 10.0, card.y + 86.0, card.w - 20.0, 12.0);
+    let frac = side.meter / chaos_mode::METER_FULL;
+    let glow = if full && !still { 0.6 + 0.4 * (t * 6.0).sin() } else { 0.4 };
+    ui::progress(v, bar, frac, &ui::Bar::new(shade(accent, 0.7), mix_colors(accent, WHITE, 0.3)).ticks(4).glow(glow));
+    let key = keys.get(Bind::Ability).iter().flatten().next().map_or("?".to_owned(), |&k| crate::settings::key_name(k));
+    let ky = card.y + 120.0;
+    let kw = ui::keycap(v, card.x + 10.0, ky, &key, 13.0);
+    let (label, lc) = if full { ("CAST!", hex(ui::GOLD)) } else { ("charging", hex(ui::TEXT3)) };
+    let a = if full && !still { 0.6 + 0.4 * (t * 6.0).sin().abs() } else { 1.0 };
+    ui::caps(v, label, card.x + 18.0 + kw, ui::baseline(ky, 12.0), 12.0, with_alpha(lc, a), 1.5);
+    v.text_right(&format!("{:.0}%", side.meter.floor()), card.right() - 10.0, ui::baseline(ky, 15.0), 15.0, hex(ui::TEXT2));
+    // Timed effects running, else the relics held.
+    let ey = card.y + 152.0;
+    if side.rush > 0.0 {
+        ui::pill(v, card.x + 10.0, ey, &format!("RUSH x2  {:.0}s", side.rush.ceil()), 9.0, hex(ui::PINK), ui::Pill::Solid);
+    } else if side.nap > 0.0 {
+        ui::pill(v, card.x + 10.0, ey, &format!("NAP  {:.0}s", side.nap.ceil()), 9.0, hex(ui::CYAN), ui::Pill::Solid);
+    } else if side.relics.is_empty() {
+        ui::caps(v, c.kind.label(), card.x + 10.0, ui::baseline(ey, 10.0), 10.0, hex(ui::TEXT4), 2.0);
+    }
+    if !side.relics.is_empty() {
+        // Relics as gems along the bottom (Phoenix greys out once spent).
+        let gy = card.bottom() - 12.0;
+        for (i, &r) in side.relics.iter().enumerate().take(9) {
+            let gx = card.x + 16.0 + i as f32 * 15.0;
+            relic_gem(v, r, gx, if side.rush > 0.0 || side.nap > 0.0 { gy } else { ey }, 5.5, 0.3);
+        }
+    }
+}
+
+/// Chaos: the opponent's fighter and meter, under their field.
+fn draw_chaos_opponent(v: &View, vs: &Versus, c: &chaos_mode::Chaos) {
+    let side = &c.them;
+    let f = side.fighter;
+    let accent = hex(vs.profile.color);
+    let bw = WIDTH as f32 * OPP_CELL;
+    let y = OPP_Y + VISIBLE_ROWS as f32 * OPP_CELL + 76.0;
+    let name = f.move_name();
+    ui::caps(v, name, OPP_X - 3.0, ui::baseline(y, 11.0), 11.0, if side.full() { WHITE } else { hex(ui::TEXT2) }, 1.5);
+    let bar = Rect::new(OPP_X - 3.0, y + 8.0, bw + 6.0, 8.0);
+    ui::progress(v, bar, side.meter / chaos_mode::METER_FULL, &ui::Bar::new(shade(accent, 0.7), mix_colors(accent, WHITE, 0.3)).glow(0.3));
+    let tag = if side.stun > 0.0 {
+        Some(("THINKING", ui::CYAN))
+    } else if side.rush > 0.0 {
+        Some(("RUSH x2", ui::PINK))
+    } else if side.nap > 0.0 {
+        Some(("NAPPING", ui::CYAN))
+    } else {
+        None
+    };
+    if let Some((t, col)) = tag {
+        ui::pill_right(v, OPP_X + bw + 3.0, y, t, 9.0, hex(col), ui::Pill::Solid);
+    }
+}
+
+/// Chaos: callouts over each field, and the banner of a move being cast.
+fn draw_chaos_overlays(v: &View, vs: &Versus, c: &chaos_mode::Chaos, still: bool) {
+    let mut stack = [0.0f32; 2];
+    for t in c.toasts.iter().rev() {
+        let k = t.t / chaos_mode::TOAST_TIME;
+        let a = if k > 0.7 { (1.0 - k) / 0.3 } else { 1.0 };
+        let rise = if still { 0.0 } else { k * 24.0 };
+        let i = t.mine as usize;
+        let (cx, y, size) = if t.mine {
+            (BOARD_X + BOARD_W / 2.0, BOARD_Y + 170.0 - stack[i] - rise, 22.0)
+        } else {
+            (OPP_X + WIDTH as f32 * OPP_CELL / 2.0, OPP_Y + 110.0 - stack[i] - rise, 15.0)
+        };
+        stack[i] += size + 8.0;
+        let col = with_alpha(hex(t.color), a);
+        let w = ui::caps_w(v, &t.text, size, 2.0) + 24.0;
+        ui::fill(v, Rect::new(cx - w / 2.0, y - size - 4.0, w, size + 14.0), 8.0, Color::new(0.0, 0.0, 0.0, 0.55 * a), Color::new(0.0, 0.0, 0.0, 0.4 * a));
+        ui::caps_centered(v, &t.text, cx, y, size, col, 2.0);
+    }
+    for cast in &c.casts {
+        let k = cast.t / chaos_mode::CAST_TIME;
+        let ease_in = (k / 0.15).min(1.0);
+        let a = if k > 0.75 { (1.0 - k) / 0.25 } else { 1.0 };
+        let f = cast.fighter;
+        let p = if cast.mine { f.profile() } else { vs.profile };
+        let accent = hex(p.color);
+        let (x, w, cy) = if cast.mine { (BOARD_X - 20.0, BOARD_W + 40.0, BOARD_Y + 300.0) } else { (OPP_X - 10.0, WIDTH as f32 * OPP_CELL + 20.0, OPP_Y + 220.0) };
+        let h = if cast.mine { 96.0 } else { 64.0 };
+        let slide = if still { 0.0 } else { (1.0 - ease_in) * 80.0 * if cast.mine { -1.0 } else { 1.0 } };
+        let band = Rect::new(x + slide, cy - h / 2.0, w, h);
+        ui::fill_h(v, band, 6.0, with_alpha(shade(accent, 0.45), 0.92 * a), with_alpha(shade(accent, 0.25), 0.85 * a));
+        ui::stroke(v, band, 6.0, 2.0, with_alpha(mix_colors(accent, WHITE, 0.4), a));
+        let face = h - 16.0;
+        draw_portrait(v, &p, band.x + 10.0, band.y + 8.0, face, with_alpha(WHITE, a));
+        let tx = band.x + face + 22.0;
+        let size = if cast.mine { 26.0 } else { 16.0 };
+        let name = f.move_name();
+        let size = ui::fit(v, name, size, band.right() - tx - 10.0).min(size);
+        ui::caps(v, if cast.mine { "YOU CAST" } else { "THEY CAST" }, tx, band.y + h * 0.36, if cast.mine { 11.0 } else { 9.0 }, with_alpha(hex(ui::TEXT2), a), 2.0);
+        ui::text_shadow(v, name, tx, band.y + h * 0.78, size, with_alpha(WHITE, a));
+    }
+}
+
+/// Tug of War: where the wall stands, as a rope between the two fields.
+fn draw_tug_bar(v: &View, game: &Game, vs: &Versus) {
+    let mine = game.walls() as f32;
+    let theirs = vs.shadow.walls() as f32;
+    let total = (mine + theirs).max(1.0);
+    // Share of the wall on their side: more = winning.
+    let share = theirs / total;
+    let r = Rect::new(BOARD_X, BOARD_Y - 30.0, BOARD_W, 10.0);
+    ui::fill(v, r, 5.0, hex(0x1a1f2c), hex(0x11141d));
+    let split = r.x + r.w * share;
+    ui::fill(v, Rect::new(r.x, r.y, split - r.x, r.h), 5.0, hex(ui::CYAN), shade(hex(ui::CYAN), 0.7));
+    let accent = hex(vs.profile.color);
+    ui::fill(v, Rect::new(split, r.y, r.right() - split, r.h), 5.0, accent, shade(accent, 0.7));
+    v.circle(split, r.center().y, 8.0, WHITE);
+    v.circle(split, r.center().y, 5.0, hex(0x2a2f3d));
+    ui::caps(v, "YOU", r.x, r.y - 6.0, 10.0, hex(ui::CYAN), 2.0);
+    ui::caps_right(v, &format!("WALL  {:.0} : {:.0}", mine, theirs), r.right(), r.y - 6.0, 10.0, hex(ui::TEXT2), 2.0);
 }
