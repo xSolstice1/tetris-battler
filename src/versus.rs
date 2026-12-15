@@ -83,6 +83,8 @@ pub struct Versus {
     /// Block Brawl: CHAOS (fighters, meters, elements, relics), and Tug of War's walls.
     pub chaos: Option<Chaos>,
     pub tug: bool,
+    /// Chaos: the player's move casts itself when charged (the auto-cast setting).
+    pub auto_cast: bool,
     /// The player's clears, resolved by Chaos, waiting to be sent (and healed) next update.
     queued: Vec<Outgoing>,
     seed: u64,
@@ -157,6 +159,7 @@ impl Versus {
             armed: false,
             chaos: None,
             tug: false,
+            auto_cast: false,
             queued: Vec::new(),
             seed,
         }
@@ -699,6 +702,13 @@ impl Versus {
         };
         c.update(dt);
         player.gravity_scale = if c.me.nap > 0.0 { 0.0 } else { 1.0 };
+        let auto = self.auto_cast && !player.game_over && c.player_wants_cast(dt, crate::danger::level(player), player.pending_garbage());
+        if auto {
+            self.cast(player);
+        }
+        let Some(c) = &mut self.chaos else {
+            return;
+        };
         if online {
             return;
         }

@@ -855,7 +855,7 @@ pub fn draw(game: &Game, paused: bool, fx: &Fx, scene: &Scene, sound_on: bool, m
     let table = Rect::new(LEFT_X, BOARD_Y + 352.0, PANEL_W, live.len() as f32 * 25.0 + 12.0);
     let chaos_on = versus.and_then(|vs| vs.chaos.as_ref());
     if let Some(c) = chaos_on {
-        draw_chaos_card(&v, c, &opts.keys, still);
+        draw_chaos_card(&v, c, &opts.keys, opts.auto_cast, still);
     } else {
         ui::section(&v, LEFT_X, table.y - 10.0, PANEL_W, "LIVE", hex(ui::TEXT2));
         ui::panel(&v, table, &ui::Panel::themed(t.panel, t.panel_line));
@@ -4139,7 +4139,7 @@ pub(crate) fn draw_cell_mark(v: &View, cell: Cell, px: f32, py: f32, size: f32, 
 
 /// Chaos, in play: the player's fighter card (meter, move, key, timers, relics) where the
 /// live stats would be.
-fn draw_chaos_card(v: &View, c: &chaos_mode::Chaos, keys: &crate::settings::Keys, still: bool) {
+fn draw_chaos_card(v: &View, c: &chaos_mode::Chaos, keys: &crate::settings::Keys, auto: bool, still: bool) {
     let side = &c.me;
     let f = side.fighter;
     let p = f.profile();
@@ -4167,7 +4167,13 @@ fn draw_chaos_card(v: &View, c: &chaos_mode::Chaos, keys: &crate::settings::Keys
     let key = keys.get(Bind::Ability).iter().flatten().next().map_or("?".to_owned(), |&k| crate::settings::key_name(k));
     let ky = card.y + 120.0;
     let kw = ui::keycap(v, card.x + 10.0, ky, &key, 13.0);
-    let (label, lc) = if full { ("CAST!", hex(ui::GOLD)) } else { ("charging", hex(ui::TEXT3)) };
+    // Auto-cast: a full saving move is being held for when it helps.
+    let (label, lc) = match (full, auto) {
+        (true, true) => ("SAVING IT", hex(ui::CYAN)),
+        (true, false) => ("CAST!", hex(ui::GOLD)),
+        (false, true) => ("auto-cast", hex(ui::TEXT3)),
+        (false, false) => ("charging", hex(ui::TEXT3)),
+    };
     let a = if full && !still { 0.6 + 0.4 * (t * 6.0).sin().abs() } else { 1.0 };
     ui::caps(v, label, card.x + 18.0 + kw, ui::baseline(ky, 12.0), 12.0, with_alpha(lc, a), 1.5);
     v.text_right(&format!("{:.0}%", side.meter.floor()), card.right() - 10.0, ui::baseline(ky, 15.0), 15.0, hex(ui::TEXT2));

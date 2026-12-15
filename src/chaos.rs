@@ -380,6 +380,8 @@ pub struct Side {
     cast_wait: f32,
     /// Quiz Brawl, bots: seconds until their next question.
     quiz_in: f32,
+    /// Seconds the meter has sat full (auto-cast holds a saving move a little while).
+    full_for: f32,
     /// Moves cast, and elements set off.
     pub casts: u32,
     pub elements: u32,
@@ -391,7 +393,7 @@ impl Side {
     pub fn new(fighter: Fighter, relics: Vec<Relic>) -> Self {
         let meter = if relics.contains(&Relic::SecondWind) { METER_FULL / 2.0 } else { 0.0 };
         let revives = relics.contains(&Relic::Phoenix) as u32;
-        Side { fighter, meter, rush: 0.0, nap: 0.0, stun: 0.0, stun_right: false, relics, revives, cast_wait: -1.0, quiz_in: 0.0, casts: 0, elements: 0, hex_flip: false }
+        Side { fighter, meter, rush: 0.0, nap: 0.0, stun: 0.0, stun_right: false, relics, revives, full_for: 0.0, cast_wait: -1.0, quiz_in: 0.0, casts: 0, elements: 0, hex_flip: false }
     }
 
     pub fn full(&self) -> bool {
@@ -459,6 +461,8 @@ impl Move {
 }
 
 pub const NAP_TIME: f32 = 8.0;
+/// Auto-cast: longest a saving move waits, charged, for a moment it helps.
+pub const AUTO_HOLD: f32 = 4.0;
 pub const RUSH_TIME: f32 = 10.0;
 pub const WINGS_ROWS: u32 = 4;
 pub const TEST_ROWS: u32 = 3;
@@ -659,6 +663,19 @@ impl Chaos {
         self.them.cast_wait <= 0.0
     }
 
+    /// Auto-cast for the player: an attacking move goes as soon as it's charged; a saving
+    /// move waits for a moment it helps (`danger` 0..1, `pending` lines) or `AUTO_HOLD` s.
+    pub fn player_wants_cast(&mut self, dt: f32, danger: f32, pending: u32) -> bool {
+        if !self.me.full() {
+            self.me.full_for = 0.0;
+            return false;
+        }
+        self.me.full_for += dt;
+        // In Tug of War, Tidy Up pulls the wall: an attack there.
+        let saving = self.me.fighter.defensive() && !(self.kind == Kind::Tug && self.me.fighter == Fighter::Luoyi);
+        !saving || danger > 0.2 || pending >= 3 || self.me.full_for >= AUTO_HOLD
+    }
+
     /// A Pop Quiz (or a Quiz Brawl question) lands on the bot: it stops to think for a
     /// while, its odds by `tier`.
     pub fn stun_bot(&mut self, tier: u32) {
@@ -767,6 +784,22 @@ mod tests {
             row[i] = Some(Cell::Piece(*k));
         }
         LineClear { rows: (0..lines).collect(), snapshot: vec![row; lines], t_spin: false, back_to_back: false, combo: 0, perfect_clear: false, attack, cancelled: 0 }
+    }
+
+    #[test]
+    fn auto_cast_fires_attacks_at_once_and_holds_saves_for_trouble() {
+        let mut c = chaos(Fighter::Deon, Vec::new());
+        assert!(!c.player_wants_cast(0.1, 0.0, 0), "not charged");
+        c.me.meter = METER_FULL;
+        assert!(c.player_wants_cast(0.1, 0.0, 0), "an attack goes at once");
+        let mut c = chaos(Fighter::Angel, Vec::new());
+        c.me.meter = METER_FULL;
+        assert!(!c.player_wants_cast(0.1, 0.0, 0), "a save waits while all is calm");
+        assert!(c.player_wants_cast(0.1, 0.0, 4), "garbage coming: now");
+        let mut c = chaos(Fighter::Angel, Vec::new());
+        c.me.meter = METER_FULL;
+        let waited = (0..50).any(|_| c.player_wants_cast(0.1, 0.0, 0));
+        assert!(waited, "never held for ever");
     }
 
     #[test]

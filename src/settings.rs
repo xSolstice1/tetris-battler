@@ -158,6 +158,9 @@ pub struct Settings {
     /// Soft drop: ms per row while held (0 = instantly to the floor).
     pub soft_ms: u32,
     pub ghost: bool,
+    /// Chaos: the fighter's move casts itself once charged (attacks at once, saving moves
+    /// when they'd help).
+    pub auto_cast: bool,
     /// Red pulse, spawn outline and heartbeat near the top.
     pub danger: bool,
     pub effects: Effects,
@@ -177,6 +180,7 @@ impl Default for Settings {
             arr_ms: 33,
             soft_ms: 33,
             ghost: true,
+            auto_cast: true,
             danger: true,
             effects: Effects::COMPETITIVE,
             scene: true,
@@ -225,6 +229,7 @@ impl Settings {
             self.music,
             flag(self.heartbeat)
         );
+        out += &format!("set.auto_cast={}\n", flag(self.auto_cast));
         for b in Bind::ALL {
             let [a, c] = self.keys.get(b);
             let k = |k: Option<KeyCode>| k.map_or("-".to_owned(), key_id);
@@ -246,6 +251,7 @@ impl Settings {
             "set.arr" => self.arr_ms = num(ARR_RANGE, self.arr_ms),
             "set.soft" => self.soft_ms = num(SOFT_RANGE, self.soft_ms),
             "set.ghost" => self.ghost = on(self.ghost),
+            "set.auto_cast" => self.auto_cast = on(self.auto_cast),
             "set.danger" => self.danger = on(self.danger),
             "set.flight" => self.effects.flight = on(self.effects.flight),
             "set.collapse" => self.effects.collapse = on(self.effects.collapse),

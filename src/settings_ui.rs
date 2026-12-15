@@ -11,6 +11,7 @@ pub enum Row {
     Arr,
     Soft,
     Ghost,
+    AutoCast,
     Danger,
     Preset,
     Flight,
@@ -31,7 +32,7 @@ pub enum Row {
 
 pub const TABS: [&str; 4] = ["GAMEPLAY", "VIDEO", "AUDIO", "CONTROLS"];
 
-const GAMEPLAY: [Row; 5] = [Row::Das, Row::Arr, Row::Soft, Row::Ghost, Row::Danger];
+const GAMEPLAY: [Row; 6] = [Row::Das, Row::Arr, Row::Soft, Row::Ghost, Row::Danger, Row::AutoCast];
 const VIDEO: [Row; 8] = [Row::Preset, Row::Flight, Row::Collapse, Row::Glide, Row::Shake, Row::Clears, Row::Scene, Row::Fullscreen];
 const AUDIO: [Row; 5] = [Row::Master, Row::Sfx, Row::Music, Row::Heartbeat, Row::Mute];
 const CONTROLS: [Row; 9] = [
@@ -83,6 +84,7 @@ impl Row {
             Row::Soft => "Soft drop speed",
             Row::Ghost => "Ghost piece",
             Row::Danger => "Danger warning",
+            Row::AutoCast => "Chaos auto-cast",
             Row::Preset => "Effects preset",
             Row::Flight => "Drop flight",
             Row::Collapse => "Line collapse",
@@ -109,6 +111,7 @@ impl Row {
             Row::Soft => "Time per row while soft drop is held. 0 drops straight to the floor.",
             Row::Ghost => "Shows where the falling piece will land.",
             Row::Danger => "Red pulse and the next piece's outline when the stack nears the top.",
+            Row::AutoCast => "Your Chaos move casts itself when charged. The move key still casts early.",
             Row::Preset => "Competitive keeps the board exactly where it is. Everything adds all motion.",
             Row::Flight => "Hard drops are drawn travelling down. The board shows its old state meanwhile.",
             Row::Collapse => "Rows slide down after a clear instead of snapping.",
@@ -188,6 +191,7 @@ impl Row {
         match self {
             Row::Ghost => s.ghost,
             Row::Danger => s.danger,
+            Row::AutoCast => s.auto_cast,
             Row::Flight => s.effects.flight,
             Row::Collapse => s.effects.collapse,
             Row::Glide => s.effects.glide,
@@ -256,6 +260,7 @@ impl Row {
         match self {
             Row::Ghost => s.ghost = !s.ghost,
             Row::Danger => s.danger = !s.danger,
+            Row::AutoCast => s.auto_cast = !s.auto_cast,
             Row::Flight => s.effects.flight = !s.effects.flight,
             Row::Collapse => s.effects.collapse = !s.effects.collapse,
             Row::Glide => s.effects.glide = !s.effects.glide,

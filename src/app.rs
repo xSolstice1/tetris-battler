@@ -553,6 +553,7 @@ impl Session {
             t.update(dt);
         }
         if let Some(vs) = &mut self.versus {
+            vs.auto_cast = opts.auto_cast;
             vs.update(dt, &mut self.game);
             for event in vs.take_events() {
                 self.scene.on_versus(&event);
